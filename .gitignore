@@ -1,0 +1,6 @@
+# binary
+/dmboot
+
+# build artifacts
+*.test
+*.out
