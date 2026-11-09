@@ -3,11 +3,14 @@ package detect
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"dmboot/internal/i18n"
 )
 
 // Part is one block device as reported by lsblk.
@@ -173,7 +176,7 @@ type OSProbe struct {
 // foreign filesystems; can take a while.
 func OSProber() ([]OSProbe, error) {
 	if _, err := exec.LookPath("os-prober"); err != nil {
-		return nil, fmt.Errorf("os-prober не найден в PATH")
+		return nil, errors.New(i18n.T("os-prober not found in PATH"))
 	}
 	out, err := exec.Command("os-prober").Output()
 	probes := parseProbes(out)

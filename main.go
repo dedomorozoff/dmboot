@@ -11,6 +11,7 @@ import (
 
 	"dmboot/internal/detect"
 	"dmboot/internal/efi"
+	"dmboot/internal/i18n"
 	"dmboot/internal/ui"
 )
 
@@ -18,14 +19,20 @@ import (
 var version = "dev"
 
 func main() {
-	dry := flag.Bool("dry-run", false, "показывать действия, не выполняя их")
-	doPrint := flag.Bool("print", false, "дамп конфигурации в JSON без TUI")
-	showVersion := flag.Bool("version", false, "показать версию и выйти")
+	dry := flag.Bool("dry-run", false, "show actions without executing them")
+	doPrint := flag.Bool("print", false, "dump configuration to JSON, no TUI")
+	showVersion := flag.Bool("version", false, "print version and exit")
+	langFlag := flag.String("lang", "", "UI language: en, ru (default: saved or en)")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println("dmboot", version)
 		return
+	}
+	if *langFlag != "" {
+		i18n.SetLang(*langFlag)
+	} else {
+		i18n.LoadSaved()
 	}
 	ui.SetDryRun(*dry)
 
@@ -54,7 +61,7 @@ func printReport() error {
 			fmt.Println(string(b))
 		}
 	} else {
-		fmt.Println("efibootmgr недоступен (не UEFI?)")
+		fmt.Println("efibootmgr unavailable (not UEFI?)")
 	}
 	rep, err := detect.Scan()
 	if err != nil {

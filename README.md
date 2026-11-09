@@ -1,99 +1,108 @@
 # dmboot
 
-TUI-утилита на Go для простой настройки Boot Manager (UEFI): записи загрузки,
-порядок, таймаут, конфиги загрузчиков. Дружит с GRUB, Windows Boot Manager,
-BSD-разделами и загрузчиками, которые использует CachyOS (systemd-boot, Limine,
-rEFInd).
+A Go TUI utility for simple Boot Manager (UEFI) configuration: boot entries,
+boot order, timeout, bootloader configs. Works with GRUB, Windows Boot Manager,
+BSD partitions and the bootloaders CachyOS ships (systemd-boot, Limine, rEFInd).
 
-Построено на [bubbletea v2](https://charm.land/bubbletea/v2) + lipgloss v2.
+Built on [bubbletea v2](https://charm.land/bubbletea/v2) + lipgloss v2.
 
-## Запуск
+> The UI and docs are in English by default. Russian is optional:
+> run with `--lang ru` or press `L` inside the TUI. The choice is
+> persisted in the config directory (`os.UserConfigDir()/dmboot/lang`).
+
+## Running
 
 ```sh
 make            # = go build
 ./dmboot
 ```
 
-- Чтение конфигурации доступно обычному пользователю.
-- Изменения требуют root: `sudo ./dmboot`.
-- `--dry-run` — показать все действия без выполнения (операции пишутся
-  в журнал с пометкой `[dry-run]`).
-- `--print` — дамп UEFI-конфигурации и сканирования в JSON, без TUI.
-- `--version` — версия (подставляется при сборке через `-ldflags`).
-- `make release` — статические бинари linux/amd64 и linux/arm64 в `dist/`.
+- Reading configuration works as a regular user.
+- Changes require root: `sudo ./dmboot`.
+- `--dry-run` — show all actions without executing them (operations are
+  still written to the journal, marked `[dry-run]`).
+- `--print` — dump UEFI configuration and scan results to JSON, no TUI.
+- `--lang en|ru` — UI language (default: saved preference or `en`).
+- `--version` — print version (injected at build time via `-ldflags`).
+- `make release` — static linux/amd64 and linux/arm64 binaries in `dist/`.
 
-### Горячие клавиши
+### Hotkeys
 
-Общие: `1`/`2`/`3`/`tab` — экраны, `u` — отменить последнюю операцию,
-`r` — обновить, `q` — выход.
+Global: `1`/`2`/`3`/`tab` — screens, `L` — toggle language,
+`u` — undo the last operation, `r` — refresh, `q` — quit.
 
-Экран «Записи UEFI»:
+The "UEFI Entries" screen:
 
-| Клавиша | Действие |
+| Key | Action |
 |---|---|
-| `↑/↓` / `j/k` | выбор записи |
-| `+` / `-` | переместить вверх/вниз по BootOrder (`+` добавляет запись вне порядка в конец) |
-| `enter` / `d` | сделать запись дефолтной |
-| `a` | включить/выключить запись (активная/неактивная) |
-| `n` | загрузить запись один раз при следующей перезагрузке (BootNext) |
-| `t` | изменить таймаут UEFI-меню |
-| `c` | добавить запись: Windows Boot Manager / FreeBSD / OpenBSD / NetBSD (по файлам, найденным на ESP) |
-| `x` | удалить запись (с подтверждением) |
+| `↑/↓` / `j/k` | select entry |
+| `+` / `-` | move up/down in BootOrder (`+` also appends an out-of-order entry) |
+| `enter` / `d` | make entry the default |
+| `a` | activate/deactivate an entry |
+| `n` | boot this entry once on the next reboot (BootNext) |
+| `t` | edit the UEFI menu timeout |
+| `c` | add an entry: Windows Boot Manager / FreeBSD / OpenBSD / NetBSD (from loader files found on the ESP) |
+| `x` | delete an entry (with confirmation) |
 
-Экран «Загрузчики» (GRUB / systemd-boot / Limine):
+The "Bootloaders" screen (GRUB / systemd-boot / Limine):
 
-| Клавиша | Действие |
+| Key | Action |
 |---|---|
-| `↑/↓` | выбор параметра/действия |
-| `enter` | править значение (для перечислимых — переключение по кругу) |
-| `p` | прогнать os-prober (найденные ОС показываются внизу экрана) |
-| | GRUB: изменения копятся в памяти, затем «Сохранить», затем «Применить grub-mkconfig» |
-| | systemd-boot/Limine: «Сохранить» пишет конфиг сразу |
+| `↑/↓` | select a setting/action |
+| `enter` | edit the value (enum-like settings cycle through values) |
+| `p` | run os-prober (detected OSes are shown at the bottom) |
+| | GRUB: edits accumulate in memory, then "Save", then "Apply grub-mkconfig" |
+| | systemd-boot/Limine: "Save" writes the config immediately |
 
-Ниже — блок «Разделы и ОС»: ESP, Windows Boot Manager (файлы на ESP + наличие
-UEFI-записи), BSD-разделы и результаты os-prober.
+Below is the "Partitions & OSes" block: ESP, Windows Boot Manager
+(loader files on the ESP + whether a UEFI entry exists), BSD partitions
+and os-prober results.
 
-Экран «Журнал»:
+The "Journal" screen:
 
-- каждое изменение dmboot пишет в JSONL-журнал
-  (`/var/lib/dmboot/history.jsonl` от root, иначе в `~/.local/state/`;
-  переопределяется `DMBOOT_JOURNAL`);
-- для операций efibootmgr хранятся forward- и undo-аргументы, для правок
-  конфигов — путь и бэкап;
-- `u` отменяет последнюю неотменённую операцию: efibootmgr-изменения
-  откатываются командой из журнала, правки файлов — восстановлением из
-  бэкапа (восстановление и создание файлов тоже обратимо — файл удаляется);
-- удаление UEFI-записи необратимо — в журнале оно помечается соответствующе.
+- every change dmboot makes is recorded to a JSONL journal
+  (`/var/lib/dmboot/history.jsonl` when run as root, otherwise
+  `~/.local/state/`; override with `DMBOOT_JOURNAL`);
+- efibootmgr operations store forward and undo arguments; config edits
+  store the file path and its backup;
+- `u` undoes the most recent not-yet-undone operation: efibootmgr changes
+  are reverted with the journal command, file edits are restored from the
+  backup (restore and create operations are reversible too — the file is
+  removed);
+- deleting a UEFI entry is irreversible — the journal marks it as such.
 
-Перед любой записью файл сохраняется в `<файл>.dmboot.bak`.
+Before every write the target file is saved to `<file>.dmboot.bak`.
 
-## Структура
+## Layout
 
 ```
-main.go                  # точка входа (+ --print, --dry-run, --version)
-internal/efi/            # обёртка efibootmgr (парсер Boot####, порядок, таймаут, записи)
-internal/detect/         # lsblk, ESP, детект загрузчиков, Windows/BSD-разделов, os-prober
-internal/kvfile/         # правка KEY=VALUE-конфигов с сохранением комментариев + бэкап
+main.go                  # entry point (+ --print, --dry-run, --lang, --version)
+internal/efi/            # efibootmgr wrapper (Boot#### parser, order, timeout, entries)
+internal/detect/         # lsblk, ESP, loader detection, Windows/BSD partitions, os-prober
+internal/kvfile/         # KEY=VALUE config editor preserving comments + backups
 internal/grub/           # /etc/default/grub + grub-mkconfig
-internal/sdboot/         # systemd-boot: loader.conf и entries
-internal/limine/         # limine.conf (формат CachyOS)
-internal/journal/        # JSONL-журнал изменений с undo
-internal/ui/             # bubbletea v2 приложение (вкладки, модалки)
+internal/sdboot/         # systemd-boot: loader.conf and entries
+internal/limine/         # limine.conf (CachyOS format)
+internal/journal/        # JSONL change journal with undo
+internal/i18n/           # minimal en/ru localization (English keys, ru table)
+internal/ui/             # bubbletea v2 app (tabs, modals)
 ```
 
-## Роадмап
+## Roadmap
 
-- [x] **Фаза 0 — каркас**: efibootmgr/lsblk-слой чтения, детект загрузчиков,
-      дашборд на bubbletea v2
-- [x] **Фаза 1 — управление записями**: reorder, default, timeout,
-      delete/activate через efibootmgr, BootNext
-- [x] **Фаза 2 — конфиги загрузчиков**: `/etc/default/grub` + `grub-mkconfig`;
-      systemd-boot `loader.conf` и список entries; Limine `limine.conf`
-      (правка timeout/default, бэкап при записи)
-- [x] **Фаза 3 — Windows/BSD**: os-prober по клавише `p`; добавление
-      Windows Boot Manager и записей BSD-загрузчиков (Loader.efi на ESP)
-      через `efibootmgr -c`; структурированные BSD-разделы
-- [x] **Фаза 4 — безопасность**: JSONL-журнал с undo (`u`), dry-run
-      (`--dry-run`), бэкапы конфигов, подтверждения опасных действий
-- [x] **Фаза 5 — релиз**: Makefile, статические бинари linux/amd64+arm64,
-      версионирование через ldflags
+- [x] **Phase 0 — scaffold**: efibootmgr/lsblk read layer, loader detection,
+      bubbletea v2 dashboard
+- [x] **Phase 1 — entry management**: reorder, default, timeout,
+      delete/activate via efibootmgr, BootNext
+- [x] **Phase 2 — bootloader configs**: `/etc/default/grub` + `grub-mkconfig`;
+      systemd-boot `loader.conf` and the entries list; Limine `limine.conf`
+      (timeout/default editing, backup on write)
+- [x] **Phase 3 — Windows/BSD**: os-prober on key `p`; adding
+      Windows Boot Manager and BSD loader entries (Loader.efi on the ESP)
+      via `efibootmgr -c`; structured BSD partitions
+- [x] **Phase 4 — safety**: JSONL journal with undo (`u`), dry-run
+      (`--dry-run`), config backups, confirmation for dangerous actions
+- [x] **Phase 5 — release**: Makefile, static linux/amd64+arm64 binaries,
+      versioning via ldflags
+- [x] **Phase 6 — i18n**: English by default, optional Russian
+      (`--lang ru` or `L` in the TUI, persisted)

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"dmboot/internal/i18n"
 	"dmboot/internal/kvfile"
 )
 
@@ -31,7 +32,7 @@ func Load(path string) (*kvfile.File, error) {
 // Needs root.
 func Apply(cfgPath string) error {
 	if _, err := os.Stat(cfgPath); err != nil {
-		return fmt.Errorf("%s не найден: %w", cfgPath, err)
+		return fmt.Errorf(i18n.T("%s not found: %w"), cfgPath, err)
 	}
 	out, err := exec.Command("grub-mkconfig", "-o", cfgPath).CombinedOutput()
 	if err != nil {

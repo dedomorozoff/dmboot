@@ -105,8 +105,8 @@ func TestConfirmViewShowsEntryName(t *testing.T) {
 		},
 		mode: modeConfirm,
 		pendingConfirm: &confirmAction{
-			title: "Удаление записи",
-			desc:  "Удалить Boot0001 «Windows Boot Manager»?",
+			title: "Delete entry",
+			desc:  "Delete Boot0001 \"Windows Boot Manager\"?",
 		},
 		width:  80,
 		height: 24,

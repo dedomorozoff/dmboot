@@ -11,11 +11,11 @@ func TestAppendReadRoundtrip(t *testing.T) {
 	t.Setenv("DMBOOT_JOURNAL", p)
 
 	e1 := Entry{
-		Time: time.Now(), Desc: "таймаут 5s",
+		Time: time.Now(), Desc: "timeout 5s",
 		Forward: []string{"-t", "5"}, Undo: []string{"-t", "3"},
 	}
 	e2 := Entry{
-		Time: time.Now(), Desc: "сохранение grub",
+		Time: time.Now(), Desc: "save grub",
 		File: &FileChange{Path: "/etc/default/grub", Backup: "/etc/default/grub.dmboot.bak"},
 	}
 	if err := Append(p, e1); err != nil {
@@ -28,7 +28,7 @@ func TestAppendReadRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(all) != 2 || all[0].Desc != "таймаут 5s" || all[1].File == nil {
+	if len(all) != 2 || all[0].Desc != "timeout 5s" || all[1].File == nil {
 		t.Errorf("roundtrip: %+v", all)
 	}
 }
@@ -42,19 +42,19 @@ func TestReadMissingFile(t *testing.T) {
 
 func TestLastUndoableAndMark(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "history.jsonl")
-	Append(p, Entry{Time: time.Now(), Desc: "необратимо", Forward: []string{"-b", "0001", "-B"}})
-	Append(p, Entry{Time: time.Now(), Desc: "порядок", Undo: []string{"-o", "0002"}})
-	Append(p, Entry{Time: time.Now(), Desc: "таймаут", Undo: []string{"-t", "5"}})
+	Append(p, Entry{Time: time.Now(), Desc: "irreversible", Forward: []string{"-b", "0001", "-B"}})
+	Append(p, Entry{Time: time.Now(), Desc: "order", Undo: []string{"-o", "0002"}})
+	Append(p, Entry{Time: time.Now(), Desc: "timeout", Undo: []string{"-t", "5"}})
 
 	i, e, ok := LastUndoable(p)
-	if !ok || e.Desc != "таймаут" {
+	if !ok || e.Desc != "timeout" {
 		t.Fatalf("last undoable = %+v ok=%v", e, ok)
 	}
 	if err := MarkUndone(p, i); err != nil {
 		t.Fatal(err)
 	}
 	_, e2, ok := LastUndoable(p)
-	if !ok || e2.Desc != "порядок" {
+	if !ok || e2.Desc != "order" {
 		t.Errorf("after mark: %+v ok=%v", e2, ok)
 	}
 

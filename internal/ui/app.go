@@ -3,16 +3,18 @@ package ui
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
-	lip "charm.land/lipgloss/v2"
 	tea "charm.land/bubbletea/v2"
+	lip "charm.land/lipgloss/v2"
 
 	"dmboot/internal/detect"
 	"dmboot/internal/efi"
+	"dmboot/internal/i18n"
 	"dmboot/internal/journal"
 )
 
@@ -43,7 +45,7 @@ type appModel struct {
 	scan    *detect.Report
 	scanErr error
 
-	tab        int // 0 = UEFI entries, 1 = loader settings
+	tab        int // 0 = UEFI entries, 1 = loader settings, 2 = journal
 	cursor     int // tab 0 cursor
 	loadCursor int // tab 1 cursor
 
@@ -57,9 +59,9 @@ type appModel struct {
 
 	createCursor int // cursor in the "add entry" modal
 
-	probing   bool // os-prober is running
-	probes    []detect.OSProbe
-	probeErr  error
+	probing  bool // os-prober is running
+	probes   []detect.OSProbe
+	probeErr error
 
 	status    string
 	statusErr bool
@@ -148,7 +150,7 @@ func applyOp(desc string, j *journal.Entry, fn func() error, onSuccess func()) t
 			return opDoneMsg{desc: "DRY-RUN: " + desc}
 		}
 		if os.Geteuid() != 0 {
-			return opDoneMsg{desc: desc, err: errors.New("нужен root (запусти sudo dmboot)")}
+			return opDoneMsg{desc: desc, err: errors.New(i18n.T("root required (run sudo dmboot)"))}
 		}
 		err := fn()
 		if err == nil && j != nil {
@@ -198,16 +200,16 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.probing = false
 		m.probes, m.probeErr = msg.probes, msg.err
 		if msg.err != nil {
-			m.status, m.statusErr = "✗ os-prober: "+msg.err.Error(), true
+			m.status, m.statusErr = "✗ "+i18n.T("os-prober")+": "+msg.err.Error(), true
 		} else {
-			m.status, m.statusErr = "os-prober: найдено систем: "+strconv.Itoa(len(msg.probes)), false
+			m.status, m.statusErr = "✓ "+fmt.Sprintf(i18n.T("os-prober: %d systems found"), len(msg.probes)), false
 		}
 
 	case undoDoneMsg:
 		if msg.err != nil {
-			m.status, m.statusErr = "✗ " + msg.desc + ": " + msg.err.Error(), true
+			m.status, m.statusErr = "✗ "+msg.desc+": "+msg.err.Error(), true
 		} else {
-			m.status, m.statusErr = "✓ " + msg.desc, false
+			m.status, m.statusErr = "✓ "+msg.desc, false
 		}
 		return m, loadBoot()
 
@@ -243,6 +245,16 @@ func (m *appModel) updateNormal(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "1", "2", "3":
 		m.tab, m.status = int(msg.String()[0]-'1'), ""
+		return m, nil
+
+	case "L":
+		i18n.Toggle()
+		_ = i18n.Save()
+		if i18n.Lang() == "ru" {
+			m.status, m.statusErr = "Язык: русский", false
+		} else {
+			m.status, m.statusErr = "Language: English", false
+		}
 		return m, nil
 
 	case "u":
@@ -289,7 +301,7 @@ func (m *appModel) updateEntries(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				Undo:    activeArgs(it.Num, it.Active),
 			}
 			return m, applyOp(
-				"вкл/выкл Boot"+it.Num, j, func() error {
+				fmt.Sprintf(i18n.T("toggle Boot%s"), it.Num), j, func() error {
 					return efi.SetActive(it.Num, !it.Active)
 				}, nil)
 		}
@@ -304,7 +316,7 @@ func (m *appModel) updateEntries(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				Undo:    undo,
 			}
 			return m, applyOp(
-				"BootNext Boot"+it.Num, j, func() error {
+				fmt.Sprintf(i18n.T("BootNext Boot%s"), it.Num), j, func() error {
 					return efi.SetBootNext(it.Num)
 				}, nil)
 		}
@@ -321,14 +333,13 @@ func (m *appModel) updateEntries(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			name := it.Name
 			m.mode = modeConfirm
 			m.pendingConfirm = &confirmAction{
-				title: "Удаление записи",
-				desc: "Удалить Boot" + num + " «" + name + "»?\n" +
-					"Запись исчезнет из UEFI. Действие необратимо.",
+				title: i18n.T("Delete entry"),
+				desc:  fmt.Sprintf(i18n.T("Delete Boot%s \"%s\"?\nThe entry will be removed from UEFI. This cannot be undone."), num, name),
 				run: func() tea.Cmd {
 					j := &journal.Entry{
 						Forward: []string{"-b", num, "-B"},
 					}
-					return applyOp("удаление Boot"+num, j, func() error {
+					return applyOp(fmt.Sprintf(i18n.T("delete Boot%s"), num), j, func() error {
 						return efi.Delete(num)
 					}, nil)
 				},
@@ -395,7 +406,7 @@ func (m *appModel) submitInput() (tea.Model, tea.Cmd) {
 	if t.numeric {
 		n, err := strconv.Atoi(val)
 		if err != nil || (n < 0 && !t.allowNeg) {
-			m.status, m.statusErr = "✗ нужно целое число", true
+			m.status, m.statusErr = i18n.T("✗ enter a whole number"), true
 			return m, nil
 		}
 	}
@@ -409,7 +420,7 @@ func (m *appModel) submitInput() (tea.Model, tea.Cmd) {
 			Forward: []string{"-t", strconv.Itoa(n)},
 			Undo:    undo,
 		}
-		return m, applyOp("таймаут "+strconv.Itoa(n)+"s", j, func() error {
+		return m, applyOp(fmt.Sprintf(i18n.T("timeout %ds"), n), j, func() error {
 			return efi.SetTimeout(n)
 		}, nil)
 	}
@@ -419,7 +430,7 @@ func (m *appModel) submitInput() (tea.Model, tea.Cmd) {
 	}
 	sec.kv.Set(t.key, val)
 	sec.markDirty(t.key)
-	m.status, m.statusErr = "изменено: "+t.key+"="+val+" (не сохранено)", false
+	m.status, m.statusErr = fmt.Sprintf(i18n.T("changed: %s=%s (unsaved)"), t.key, val), false
 	return m, nil
 }
 
@@ -547,9 +558,9 @@ func (m *appModel) updateCreate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeNormal
 		switch {
 		case c.exists:
-			m.status, m.statusErr = "запись уже есть: "+c.label, false
+			m.status, m.statusErr = fmt.Sprintf(i18n.T("entry already exists: %s"), c.label), false
 		case !c.canCreate:
-			m.status, m.statusErr = "✗ не найден ESP-раздел (диск/номер) для efibootmgr", true
+			m.status, m.statusErr = i18n.T("✗ no ESP partition (disk/number) found for efibootmgr"), true
 		default:
 			j := &journal.Entry{
 				Forward: []string{
@@ -557,7 +568,7 @@ func (m *appModel) updateCreate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					"-L", c.label, "-l", c.efiPath,
 				},
 			}
-			return m, applyOp("создание записи "+c.label, j, func() error {
+			return m, applyOp(fmt.Sprintf(i18n.T("create entry %s"), c.label), j, func() error {
 				return efi.CreateEntry(c.disk, c.part, c.label, c.efiPath)
 			}, nil)
 		}
@@ -568,9 +579,9 @@ func (m *appModel) updateCreate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m *appModel) renderCreate() string {
 	cands := m.createCandidates()
 	var body strings.Builder
-	body.WriteString(sectionStyle.Render(" Добавить boot-запись ") + "\n\n")
+	body.WriteString(sectionStyle.Render(i18n.T(" Add boot entry ")) + "\n\n")
 	if len(cands) == 0 {
-		body.WriteString(dimStyle.Render("  кандидатов не найдено (нет файлов загрузчиков на ESP)") + "\n")
+		body.WriteString(dimStyle.Render(i18n.T("no candidates found (no loader files on ESP)")) + "\n")
 	}
 	for i, c := range cands {
 		prefix := "  "
@@ -587,12 +598,12 @@ func (m *appModel) renderCreate() string {
 			dimStyle.Render("  "+c.efiPath) + "\n")
 		body.WriteString(dimStyle.Render("      "+c.desc) + "\n")
 		if c.exists {
-			body.WriteString(dimStyle.Render("      запись уже существует") + "\n")
+			body.WriteString(dimStyle.Render(i18n.T("      entry already exists")) + "\n")
 		} else if !c.canCreate {
-			body.WriteString(errStyle.Render("      ESP не смонтирован — смонтируй и обнови (r)") + "\n")
+			body.WriteString(errStyle.Render(i18n.T("      ESP not mounted — mount it and refresh (r)")) + "\n")
 		}
 	}
-	body.WriteString("\n" + footerStyle.Render(" enter — создать · esc — отмена "))
+	body.WriteString("\n" + footerStyle.Render(i18n.T(" enter — create · esc — cancel ")))
 	return lip.Place(m.modalWidth(64), 14, lip.Center, lip.Center, modalStyle.Render(body.String()))
 }
 
@@ -616,18 +627,18 @@ func (m *appModel) moveUp(items []displayItem) (tea.Model, tea.Cmd) {
 			Forward: []string{"-o", strings.Join(added, ",")},
 			Undo:    orderUndoArgs(m.boot.Order),
 		}
-		return m, applyOp("добавление в порядок", j, func() error {
+		return m, applyOp(i18n.T("add to boot order"), j, func() error {
 			return efi.SetOrder(added)
 		}, nil)
 	case alreadyAtEdge:
-		m.status, m.statusErr = "уже первый в порядке", false
+		m.status, m.statusErr = i18n.T("already first in boot order"), false
 		return m, nil
 	}
 	j := &journal.Entry{
 		Forward: []string{"-o", strings.Join(newOrder, ",")},
 		Undo:    orderUndoArgs(m.boot.Order),
 	}
-	return m, applyOp("перемещение вверх", j, func() error {
+	return m, applyOp(i18n.T("move up"), j, func() error {
 		return efi.SetOrder(newOrder)
 	}, nil)
 }
@@ -640,17 +651,17 @@ func (m *appModel) moveDown(items []displayItem) (tea.Model, tea.Cmd) {
 	newOrder, res := moveInOrder(m.boot.Order, it.Num, +1)
 	switch res {
 	case notInOrder:
-		m.status, m.statusErr = "запись и так не в порядке загрузки", false
+		m.status, m.statusErr = i18n.T("entry is already not in boot order"), false
 		return m, nil
 	case alreadyAtEdge:
-		m.status, m.statusErr = "уже последний в порядке", false
+		m.status, m.statusErr = i18n.T("already last in boot order"), false
 		return m, nil
 	}
 	j := &journal.Entry{
 		Forward: []string{"-o", strings.Join(newOrder, ",")},
 		Undo:    orderUndoArgs(m.boot.Order),
 	}
-	return m, applyOp("перемещение вниз", j, func() error {
+	return m, applyOp(i18n.T("move down"), j, func() error {
 		return efi.SetOrder(newOrder)
 	}, nil)
 }
@@ -662,14 +673,14 @@ func (m *appModel) setDefault(items []displayItem) (tea.Model, tea.Cmd) {
 	}
 	newOrder, already := moveToFront(m.boot.Order, it.Num)
 	if already {
-		m.status, m.statusErr = "уже загрузка по умолчанию", false
+		m.status, m.statusErr = i18n.T("already the default boot entry"), false
 		return m, nil
 	}
 	j := &journal.Entry{
 		Forward: []string{"-o", strings.Join(newOrder, ",")},
 		Undo:    orderUndoArgs(m.boot.Order),
 	}
-	return m, applyOp("дефолтная запись Boot"+it.Num, j, func() error {
+	return m, applyOp(fmt.Sprintf(i18n.T("default entry Boot%s"), it.Num), j, func() error {
 		return efi.SetOrder(newOrder)
 	}, nil)
 }
@@ -751,12 +762,16 @@ func (m *appModel) renderHeader() string {
 		b.WriteString(badgeDry.Render(" dry-run "))
 	}
 	if os.Geteuid() == 0 {
-		b.WriteString(badgeRoot.Render(" root "))
+		b.WriteString(badgeRoot.Render(i18n.T(" root ")))
 	} else {
-		b.WriteString(badgeUser.Render(" только чтение "))
+		b.WriteString(badgeUser.Render(i18n.T(" read-only ")))
 	}
 	b.WriteString("\n  ")
-	for i, name := range []string{"[1] Записи UEFI", "[2] Загрузчики", "[3] Журнал"} {
+	for i, name := range []string{
+		i18n.T("[1] UEFI Entries"),
+		i18n.T("[2] Bootloaders"),
+		i18n.T("[3] Journal"),
+	} {
 		if i == m.tab {
 			b.WriteString(tabActiveStyle.Render(" " + name + " "))
 		} else {
@@ -771,16 +786,16 @@ func (m *appModel) renderEntries() string {
 	var b strings.Builder
 	b.WriteString(m.renderHeader())
 
-	b.WriteString(sectionStyle.Render("UEFI Boot Entries"))
+	b.WriteString(sectionStyle.Render(i18n.T("UEFI Boot Entries")))
 	switch {
 	case m.bootErr != nil:
-		b.WriteString("\n  " + errStyle.Render("ошибка: "+m.bootErr.Error()))
+		b.WriteString("\n  " + errStyle.Render(fmt.Sprintf(i18n.T("error: %s"), m.bootErr.Error())))
 		if !efi.Available() {
-			b.WriteString(" (машина не в UEFI-режиме?)")
+			b.WriteString(" " + i18n.T("(machine not booted in UEFI mode?)"))
 		}
 		b.WriteString("\n")
 	case m.boot == nil:
-		b.WriteString("\n  " + dimStyle.Render("читаю efibootmgr…") + "\n")
+		b.WriteString("\n  " + dimStyle.Render(i18n.T("reading efibootmgr…")) + "\n")
 	default:
 		b.WriteString("\n")
 		def := m.boot.DefaultNum()
@@ -805,10 +820,10 @@ func (m *appModel) renderEntries() string {
 				marks = append(marks, defaultStyle.Render("[default]"))
 			}
 			if it.Num == m.boot.CurrentBoot {
-				marks = append(marks, currentStyle.Render("[текущая]"))
+				marks = append(marks, currentStyle.Render(i18n.T("[current]")))
 			}
 			if !it.inOrder {
-				marks = append(marks, dimStyle.Render("[не в порядке]"))
+				marks = append(marks, dimStyle.Render(i18n.T("[not in order]")))
 			}
 			if len(marks) > 0 {
 				b.WriteString("  " + strings.Join(marks, " "))
@@ -816,16 +831,16 @@ func (m *appModel) renderEntries() string {
 			b.WriteString("\n")
 		}
 		b.WriteString("\n  ")
-		b.WriteString(dimStyle.Render(
-			"порядок: " + strings.Join(m.boot.Order, " → ")))
+		b.WriteString(dimStyle.Render(fmt.Sprintf(i18n.T("order: %s"),
+			strings.Join(m.boot.Order, " → "))))
 		if m.boot.Timeout >= 0 {
-			b.WriteString(dimStyle.Render("   таймаут: "+strconv.Itoa(m.boot.Timeout)+"s"))
+			b.WriteString(dimStyle.Render(fmt.Sprintf(i18n.T("timeout: %ds"), m.boot.Timeout)))
 		}
 		b.WriteString("\n")
 	}
 
-	b.WriteString(m.renderStatusAndFooter(
-		" ↑/↓ выбор · +/- порядок · enter дефолт · a вкл/выкл · n BootNext · t таймаут · c добавить · x удалить · r обновить · tab экраны · q выход "))
+	b.WriteString(m.renderStatusAndFooter(i18n.T(
+		" ↑/↓ select · +/- reorder · enter default · a on/off · n BootNext · t timeout · c add · x delete · r refresh · tab screens · q quit ")))
 	return b.String()
 }
 
@@ -837,22 +852,22 @@ func (m *appModel) renderConfirm() string {
 	}
 	body := warnStyle.Render(" ⚠ "+act.title+" ") + "\n\n" +
 		act.desc + "\n\n" +
-		footerStyle.Render(" [enter/y] да   [esc/n] отмена ")
+		footerStyle.Render(i18n.T(" [enter/y] yes   [esc/n] cancel "))
 	return lip.Place(m.modalWidth(60), 10, lip.Center, lip.Center, modalStyle.Render(body))
 }
 
 func (m *appModel) renderInput() string {
-	title, hint := "Правка значения", ""
+	title, hint := i18n.T("Edit value"), ""
 	if t := m.pendingInput; t != nil {
 		switch {
 		case t.secIdx < 0:
-			title = "⏱ Таймаут UEFI-меню (секунды)"
+			title = i18n.T("⏱ UEFI menu timeout (seconds)")
 			if m.boot != nil && m.boot.Timeout >= 0 {
-				hint = "текущее: " + strconv.Itoa(m.boot.Timeout)
+				hint = fmt.Sprintf(i18n.T("current: %s"), strconv.Itoa(m.boot.Timeout))
 			}
 		default:
 			if sec := m.sectionAt(t.secIdx); sec != nil {
-				title = "Правка " + t.key + " — " + baseName(sec.kv.Path)
+				title = fmt.Sprintf(i18n.T("Edit %s — %s"), t.key, baseName(sec.kv.Path))
 			}
 		}
 	}
@@ -866,7 +881,7 @@ func (m *appModel) renderInput() string {
 	}
 	body := sectionStyle.Render(" "+title+" ") + "\n\n" +
 		boldStyle.Render(buf) + "\n" +
-		dimStyle.Render(strings.TrimSpace(hint+" · enter — применить · esc — отмена"))
+		dimStyle.Render(strings.TrimSpace(hint+i18n.T(" · enter — apply · esc — cancel")))
 	return lip.Place(m.modalWidth(56), 9, lip.Center, lip.Center, modalStyle.Render(body))
 }
 

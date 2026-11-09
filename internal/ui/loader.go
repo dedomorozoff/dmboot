@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"dmboot/internal/detect"
 	"dmboot/internal/efi"
 	"dmboot/internal/grub"
+	"dmboot/internal/i18n"
 	"dmboot/internal/journal"
 	"dmboot/internal/kvfile"
 	"dmboot/internal/limine"
@@ -172,24 +174,24 @@ func (m *appModel) loaderRows() []row {
 		switch sec.kind {
 		case "grub":
 			rows = append(rows,
-				setting(sec, i, grub.KeyTimeout, "GRUB_TIMEOUT (секунды, -1 = ждать вечно)", true, true),
-				setting(sec, i, grub.KeyDefault, "GRUB_DEFAULT (номер, id или saved)", false, false),
+				setting(sec, i, grub.KeyTimeout, i18n.T("GRUB_TIMEOUT (seconds, -1 = wait forever)"), true, true),
+				setting(sec, i, grub.KeyDefault, i18n.T("GRUB_DEFAULT (number, id or saved)"), false, false),
 				setting(sec, i, grub.KeyStyle, "GRUB_TIMEOUT_STYLE", false, false, "menu", "hidden", "countdown"),
 				setting(sec, i, grub.KeyOSProber, "GRUB_DISABLE_OS_PROBER", false, false, "false", "true"),
-				row{sec: sec, secIdx: i, kind: rowSave, label: "[Сохранить /etc/default/grub]"},
-				row{sec: sec, secIdx: i, kind: rowApply, label: "[Применить: grub-mkconfig → " + baseName(sec.applyPath) + "]"},
+				row{sec: sec, secIdx: i, kind: rowSave, label: i18n.T("[Save /etc/default/grub]")},
+				row{sec: sec, secIdx: i, kind: rowApply, label: fmt.Sprintf(i18n.T("[Apply: grub-mkconfig → %s]"), baseName(sec.applyPath))},
 			)
 		case "systemd-boot":
 			rows = append(rows,
-				setting(sec, i, "default", "default (имя entry-файла или @saved)", false, false),
-				setting(sec, i, "timeout", "timeout (секунды)", true, false),
-				row{sec: sec, secIdx: i, kind: rowSave, label: "[Сохранить loader.conf]"},
+				setting(sec, i, "default", i18n.T("default (entry file name or @saved)"), false, false),
+				setting(sec, i, "timeout", i18n.T("timeout (seconds)"), true, false),
+				row{sec: sec, secIdx: i, kind: rowSave, label: i18n.T("[Save loader.conf]")},
 			)
 		case "limine":
 			rows = append(rows,
-				setting(sec, i, "timeout", "timeout (секунды)", true, false),
-				setting(sec, i, "default_entry", "default_entry (номер или имя)", false, false),
-				row{sec: sec, secIdx: i, kind: rowSave, label: "[Сохранить limine.conf]"},
+				setting(sec, i, "timeout", i18n.T("timeout (seconds)"), true, false),
+				setting(sec, i, "default_entry", "default_entry", false, false),
+				row{sec: sec, secIdx: i, kind: rowSave, label: i18n.T("[Save limine.conf]")},
 			)
 		}
 	}
@@ -212,7 +214,7 @@ func (m *appModel) updateLoader(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "p":
 		if !m.probing {
 			m.probing = true
-			m.status, m.statusErr = "os-prober запущен, это может занять время…", false
+			m.status, m.statusErr = i18n.T("os-prober started, this may take a while…"), false
 			return m, runProber()
 		}
 	}
@@ -238,7 +240,7 @@ func (m *appModel) activateLoaderRow(rows []row) (tea.Model, tea.Cmd) {
 			next := nextInCycle(r.cycle, cur)
 			r.sec.kv.Set(r.key, next)
 			r.sec.markDirty(r.key)
-			m.status, m.statusErr = "изменено: "+r.key+"="+next+" (не сохранено)", false
+			m.status, m.statusErr = fmt.Sprintf(i18n.T("changed: %s=%s (unsaved)"), r.key, next), false
 			return m, nil
 		}
 		cur, _ := r.sec.kv.Get(r.key)
@@ -255,7 +257,7 @@ func (m *appModel) activateLoaderRow(rows []row) (tea.Model, tea.Cmd) {
 				Backup: sec.kv.Path + ".dmboot.bak",
 			},
 		}
-		return m, applyOp("сохранение "+baseName(sec.kv.Path), j, func() error {
+		return m, applyOp(fmt.Sprintf(i18n.T("save %s"), baseName(sec.kv.Path)), j, func() error {
 			return kvfile.SaveWithBackup(sec.kv.Path, sec.kv.Render())
 		}, func() { sec.clearDirty() })
 
@@ -264,8 +266,7 @@ func (m *appModel) activateLoaderRow(rows []row) (tea.Model, tea.Cmd) {
 		m.mode = modeConfirm
 		m.pendingConfirm = &confirmAction{
 			title: "grub-mkconfig",
-			desc: "Перегенерировать " + sec.applyPath + " из /etc/default/grub?\n" +
-				"Текущий grub.cfg будет перезаписан.",
+			desc:  fmt.Sprintf(i18n.T("Regenerate %s from /etc/default/grub?\nThe current grub.cfg will be overwritten."), sec.applyPath),
 			run: func() tea.Cmd {
 				j := &journal.Entry{
 					Forward: []string{"grub-mkconfig", "-o", sec.applyPath},
@@ -293,20 +294,20 @@ func nextInCycle(cycle []string, cur string) string {
 func (m *appModel) renderLoader() string {
 	var b strings.Builder
 	b.WriteString(m.renderHeader())
-	b.WriteString(sectionStyle.Render("Конфигурация загрузчиков") + "\n")
+	b.WriteString(sectionStyle.Render(i18n.T("Bootloader configuration")) + "\n")
 
 	switch {
 	case m.scanErr != nil:
-		b.WriteString("  " + errStyle.Render("ошибка сканирования: "+m.scanErr.Error()) + "\n")
+		b.WriteString("  " + errStyle.Render(fmt.Sprintf(i18n.T("scan error: %s"), m.scanErr.Error())) + "\n")
 	case len(m.sections) == 0:
-		b.WriteString("  " + dimStyle.Render("конфигурируемые загрузчики (grub / systemd-boot / limine) не найдены") + "\n")
+		b.WriteString("  " + dimStyle.Render(i18n.T("no configurable bootloaders (grub / systemd-boot / limine) found")) + "\n")
 	default:
 		rows := m.loaderRows()
 		rowIdx := 0
 		for si, sec := range m.sections {
 			b.WriteString("\n" + subtitleStyle.Render("▌ "+sec.title) + "\n")
 			if sec.loadErr != nil {
-				b.WriteString("  " + errStyle.Render("записи: "+sec.loadErr.Error()) + "\n")
+				b.WriteString("  " + errStyle.Render(fmt.Sprintf(i18n.T("entries: %s"), sec.loadErr.Error())) + "\n")
 			}
 			for _, r := range rows {
 				if r.secIdx != si {
@@ -320,7 +321,7 @@ func (m *appModel) renderLoader() string {
 				case rowSetting:
 					val, ok := r.sec.kv.Get(r.key)
 					if !ok {
-						val = dimStyle.Render("(не задано)")
+						val = dimStyle.Render(i18n.T("(not set)"))
 					}
 					mark := ""
 					if r.sec.dirty[r.key] {
@@ -335,7 +336,7 @@ func (m *appModel) renderLoader() string {
 			switch sec.kind {
 			case "systemd-boot":
 				if len(sec.entries) > 0 {
-					b.WriteString(dimStyle.Render("  записи:") + "\n")
+					b.WriteString(dimStyle.Render(i18n.T("  entries:")) + "\n")
 					for _, e := range sec.entries {
 						src := e.Linux
 						if src == "" {
@@ -350,46 +351,46 @@ func (m *appModel) renderLoader() string {
 					}
 				}
 			case "grub":
-				b.WriteString(dimStyle.Render("  применение: grub-mkconfig -o "+sec.applyPath) + "\n")
+				b.WriteString(dimStyle.Render(fmt.Sprintf(i18n.T("apply: grub-mkconfig -o %s"), sec.applyPath)) + "\n")
 			}
 		}
 	}
 
-	b.WriteString("\n" + subtitleStyle.Render("▌ Разделы и ОС") + "\n")
+	b.WriteString("\n" + subtitleStyle.Render(i18n.T("▌ Partitions & OSes")) + "\n")
 	if m.scan == nil {
-		b.WriteString("  " + dimStyle.Render("сканирую диски…") + "\n")
+		b.WriteString("  " + dimStyle.Render(i18n.T("scanning disks…")) + "\n")
 	} else {
 		if len(m.scan.ESPs) > 0 {
-			b.WriteString("  ESP: " + strings.Join(m.scan.ESPs, ", ") + "\n")
+			b.WriteString(fmt.Sprintf(i18n.T("ESP: %s"), strings.Join(m.scan.ESPs, ", ")) + "\n")
 		}
 		if wl := windowsLoader(m.scan); wl != nil {
 			b.WriteString("  Windows: " + wl.Path)
 			if entryExists(m.boot, "windows boot manager", `\efi\microsoft`) {
-				b.WriteString(dimStyle.Render("  (UEFI-запись есть)"))
+				b.WriteString(dimStyle.Render(i18n.T("  (UEFI entry exists)")))
 			} else {
-				b.WriteString(accentStyle.Render("  (UEFI-записи нет — клавиша c на вкладке [1])"))
+				b.WriteString(accentStyle.Render(i18n.T("  (no UEFI entry — press c on tab [1])")))
 			}
 			b.WriteString("\n")
 		} else {
-			b.WriteString("  Windows: не найден\n")
+			b.WriteString(i18n.T("Windows: not found") + "\n")
 		}
 		if len(m.scan.BSDParts) == 0 {
-			b.WriteString("  BSD-разделы: не найдены\n")
+			b.WriteString(i18n.T("BSD partitions: none found") + "\n")
 		}
 		for _, p := range m.scan.BSDParts {
 			info := strings.Join(nonEmpty([]string{p.FSType, p.PartType, p.Size}), ", ")
-			b.WriteString("  BSD: " + p.Path + dimStyle.Render("  ("+info+")") + "\n")
+			b.WriteString(fmt.Sprintf(i18n.T("BSD: %s"), p.Path) + dimStyle.Render("  ("+info+")") + "\n")
 		}
 	}
 
 	b.WriteString("\n" + subtitleStyle.Render("▌ os-prober") + "\n")
 	switch {
 	case m.probing:
-		b.WriteString("  " + dimStyle.Render("сканирую системы…") + "\n")
+		b.WriteString("  " + dimStyle.Render(i18n.T("scanning systems…")) + "\n")
 	case m.probeErr != nil:
 		b.WriteString("  " + errStyle.Render(m.probeErr.Error()) + "\n")
 	case len(m.probes) == 0:
-		b.WriteString("  " + dimStyle.Render("не запускался — нажми p") + "\n")
+		b.WriteString("  " + dimStyle.Render(i18n.T("not run yet — press p")) + "\n")
 	default:
 		for _, pr := range m.probes {
 			b.WriteString("  • " + pr.Long +
@@ -397,8 +398,8 @@ func (m *appModel) renderLoader() string {
 		}
 	}
 
-	b.WriteString(m.renderStatusAndFooter(
-		" ↑/↓ выбор · enter править/действие · p os-prober · r обновить · tab экраны · q выход "))
+	b.WriteString(m.renderStatusAndFooter(i18n.T(
+		" ↑/↓ select · enter edit/apply · p os-prober · r refresh · tab screens · q quit ")))
 	return b.String()
 }
 

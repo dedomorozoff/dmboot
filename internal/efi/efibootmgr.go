@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"dmboot/internal/i18n"
 )
 
 // Entry is a single UEFI boot entry (a Boot#### variable).
@@ -46,13 +48,13 @@ func Available() bool {
 // entries requires root.
 func Read() (*Info, error) {
 	if !Available() {
-		return nil, fmt.Errorf("утилита efibootmgr не найдена в PATH")
+		return nil, errors.New(i18n.T("efibootmgr utility not found in PATH"))
 	}
 	out, err := exec.Command("efibootmgr", "-v").Output()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), "not supported") {
-			return nil, fmt.Errorf("система загружена не в UEFI-режиме (EFI-переменных нет)")
+			return nil, errors.New(i18n.T("system not booted in UEFI mode (no EFI variables)"))
 		}
 		return nil, fmt.Errorf("efibootmgr: %w", err)
 	}
@@ -151,7 +153,7 @@ func run(args ...string) error {
 // SetOrder replaces the BootOrder (most preferred entry first).
 func SetOrder(order []string) error {
 	if len(order) == 0 {
-		return fmt.Errorf("нельзя очистить BootOrder полностью")
+		return errors.New(i18n.T("cannot clear BootOrder completely"))
 	}
 	return run("-o", strings.Join(order, ","))
 }
@@ -159,7 +161,7 @@ func SetOrder(order []string) error {
 // SetTimeout sets the boot menu timeout in seconds (0..9999).
 func SetTimeout(sec int) error {
 	if sec < 0 || sec > 9999 {
-		return fmt.Errorf("таймаут должен быть в диапазоне 0..9999, получено %d", sec)
+		return fmt.Errorf(i18n.T("timeout must be 0..9999, got %d"), sec)
 	}
 	return run("-t", strconv.Itoa(sec))
 }

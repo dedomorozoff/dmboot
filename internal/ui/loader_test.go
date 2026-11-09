@@ -69,7 +69,7 @@ func TestLoaderViewRendersSections(t *testing.T) {
 	if !strings.Contains(view, "GRUB (") {
 		t.Error("missing grub section title")
 	}
-	if !strings.Contains(view, "GRUB_TIMEOUT (секунды, -1 = ждать вечно): 5") {
+	if !strings.Contains(view, "GRUB_TIMEOUT (seconds, -1 = wait forever): 5") {
 		t.Error("missing GRUB_TIMEOUT row with value")
 	}
 	if !strings.Contains(view, "): saved") ||
@@ -83,7 +83,7 @@ func TestLoaderViewRendersSections(t *testing.T) {
 
 func TestLoaderViewEmptyEntries(t *testing.T) {
 	m := &appModel{sections: nil, tab: 1, width: 100, height: 30}
-	if view := m.render(); !strings.Contains(view, "не найдены") {
+	if view := m.render(); !strings.Contains(view, "no configurable bootloaders") {
 		t.Errorf("empty sections view: %s", view)
 	}
 }

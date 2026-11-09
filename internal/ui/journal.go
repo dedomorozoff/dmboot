@@ -1,12 +1,13 @@
 package ui
 
 import (
-	"strconv"
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
 	"dmboot/internal/efi"
+	"dmboot/internal/i18n"
 	"dmboot/internal/journal"
 	"dmboot/internal/kvfile"
 )
@@ -19,7 +20,7 @@ func undoLastCmd() tea.Cmd {
 		p := journal.Path()
 		i, e, ok := journal.LastUndoable(p)
 		if !ok {
-			return undoDoneMsg{desc: "нечего отменять"}
+			return undoDoneMsg{desc: i18n.T("nothing to undo")}
 		}
 		var err error
 		switch {
@@ -29,33 +30,33 @@ func undoLastCmd() tea.Cmd {
 			err = kvfile.Restore(e.File.Path)
 		}
 		if err != nil {
-			return undoDoneMsg{desc: "отмена: " + e.Desc, err: err}
+			return undoDoneMsg{desc: fmt.Sprintf(i18n.T("undo: %s"), e.Desc), err: err}
 		}
 		if markErr := journal.MarkUndone(p, i); markErr != nil {
-			return undoDoneMsg{desc: "отмена: " + e.Desc, err: markErr}
+			return undoDoneMsg{desc: fmt.Sprintf(i18n.T("undo: %s"), e.Desc), err: markErr}
 		}
-		return undoDoneMsg{desc: "отмена: " + e.Desc}
+		return undoDoneMsg{desc: fmt.Sprintf(i18n.T("undo: %s"), e.Desc)}
 	}
 }
 
 func (m *appModel) renderJournal() string {
 	var b strings.Builder
 	b.WriteString(m.renderHeader())
-	b.WriteString(sectionStyle.Render("Журнал изменений") + "\n")
+	b.WriteString(sectionStyle.Render(i18n.T("Change journal")) + "\n")
 
 	entries, err := journal.Read(journal.Path())
 	switch {
 	case err != nil:
 		b.WriteString("  " + errStyle.Render(err.Error()) + "\n")
 	case len(entries) == 0:
-		b.WriteString("  " + dimStyle.Render("пусто — изменения пока не делались") + "\n")
+		b.WriteString("  " + dimStyle.Render(i18n.T("empty — no changes made yet")) + "\n")
 	default:
 		const showLast = 30
 		start := 0
 		if len(entries) > showLast {
 			start = len(entries) - showLast
-			b.WriteString(dimStyle.Render(
-				"  … показаны последние "+strconv.Itoa(showLast)+" из "+strconv.Itoa(len(entries))) + "\n")
+			b.WriteString(dimStyle.Render(fmt.Sprintf(i18n.T("… showing last %d of %d"),
+				showLast, len(entries))) + "\n")
 		}
 		for _, e := range entries[start:] {
 			line := "  " + e.Time.Format("02.01 15:04:05") + "  " + e.Desc
@@ -65,7 +66,7 @@ func (m *appModel) renderJournal() string {
 				marks = append(marks, "[dry-run]")
 			}
 			if e.Undone {
-				marks = append(marks, "[отменено]")
+				marks = append(marks, i18n.T("[undone]"))
 			}
 			if len(marks) > 0 {
 				b.WriteString("  " + dimStyle.Render(strings.Join(marks, " ")))
@@ -74,7 +75,7 @@ func (m *appModel) renderJournal() string {
 		}
 	}
 
-	b.WriteString(m.renderStatusAndFooter(
-		" u отменить последнее · r обновить · tab экраны · q выход "))
+	b.WriteString(m.renderStatusAndFooter(i18n.T(
+		" u undo last · r refresh · tab screens · q quit ")))
 	return b.String()
 }

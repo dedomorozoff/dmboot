@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"dmboot/internal/i18n"
 )
 
 // Line is one line of the file. Either it is a parsed setting (IsSet) or
@@ -186,7 +188,7 @@ func SaveWithBackup(path, content string) error {
 			mode = st.Mode().Perm()
 		}
 		if err := os.WriteFile(path+".dmboot.bak", old, mode); err != nil {
-			return fmt.Errorf("не удалось сделать бэкап: %w", err)
+			return fmt.Errorf(i18n.T("failed to create backup: %w"), err)
 		}
 	}
 	return writeFileAtomic(path, []byte(content), mode)
