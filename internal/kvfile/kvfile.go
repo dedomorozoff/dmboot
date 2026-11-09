@@ -5,7 +5,6 @@ package kvfile
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,10 +176,12 @@ func (f *File) renderLine(l Line) string {
 // at path+".dmboot.bak". Permissions of the original file are preserved.
 func SaveWithBackup(path, content string) error {
 	var mode os.FileMode = 0o644
-	if old, err := os.ReadFile(path); err == nil {
-		if string(old) == content {
+	var old []byte
+	if data, err := os.ReadFile(path); err == nil {
+		if string(data) == content {
 			return nil // nothing changed
 		}
+		old = data
 		if st, statErr := os.Stat(path); statErr == nil {
 			mode = st.Mode().Perm()
 		}
@@ -188,12 +189,34 @@ func SaveWithBackup(path, content string) error {
 			return fmt.Errorf("не удалось сделать бэкап: %w", err)
 		}
 	}
+	return writeFileAtomic(path, []byte(content), mode)
+}
+
+// Restore reverts the effect of a previous SaveWithBackup: the backup
+// content is written back, or the file is removed when it had no backup
+// (i.e. it was newly created by dmboot). The backup itself is preserved.
+func Restore(path string) error {
+	bak, err := os.ReadFile(path + ".dmboot.bak")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return os.Remove(path)
+		}
+		return err
+	}
+	mode := os.FileMode(0o644)
+	if st, statErr := os.Stat(path); statErr == nil {
+		mode = st.Mode().Perm()
+	}
+	return writeFileAtomic(path, bak, mode)
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".dmboot-*")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
-	if _, err := io.WriteString(tmp, content); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)
 		return err

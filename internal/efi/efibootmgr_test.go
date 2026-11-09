@@ -6,6 +6,7 @@ import (
 )
 
 const sample = `BootCurrent: 0002
+BootNext: 0001
 Timeout: 3 seconds
 BootOrder: 0002,0001,0000,0003
 Boot0000* UEFI QEMU DVD-ROM	PciRoot(0x00)/Pci(0x02)/Pci(0x01,0x00)/Pci(0x02,0x00)/Sata(0,0,0)
@@ -22,6 +23,9 @@ func TestParse(t *testing.T) {
 	}
 	if info.CurrentBoot != "0002" {
 		t.Errorf("CurrentBoot = %q, want 0002", info.CurrentBoot)
+	}
+	if info.BootNext != "0001" {
+		t.Errorf("BootNext = %q, want 0001", info.BootNext)
 	}
 	if info.Timeout != 3 {
 		t.Errorf("Timeout = %d, want 3", info.Timeout)

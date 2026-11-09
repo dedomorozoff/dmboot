@@ -11,6 +11,7 @@ import (
 	"dmboot/internal/detect"
 	"dmboot/internal/efi"
 	"dmboot/internal/grub"
+	"dmboot/internal/journal"
 	"dmboot/internal/kvfile"
 	"dmboot/internal/limine"
 	"dmboot/internal/sdboot"
@@ -248,7 +249,13 @@ func (m *appModel) activateLoaderRow(rows []row) (tea.Model, tea.Cmd) {
 
 	case rowSave:
 		sec := r.sec
-		return m, applyOp("сохранение "+baseName(sec.kv.Path), func() error {
+		j := &journal.Entry{
+			File: &journal.FileChange{
+				Path:   sec.kv.Path,
+				Backup: sec.kv.Path + ".dmboot.bak",
+			},
+		}
+		return m, applyOp("сохранение "+baseName(sec.kv.Path), j, func() error {
 			return kvfile.SaveWithBackup(sec.kv.Path, sec.kv.Render())
 		}, func() { sec.clearDirty() })
 
@@ -260,7 +267,10 @@ func (m *appModel) activateLoaderRow(rows []row) (tea.Model, tea.Cmd) {
 			desc: "Перегенерировать " + sec.applyPath + " из /etc/default/grub?\n" +
 				"Текущий grub.cfg будет перезаписан.",
 			run: func() tea.Cmd {
-				return applyOp("grub-mkconfig", func() error {
+				j := &journal.Entry{
+					Forward: []string{"grub-mkconfig", "-o", sec.applyPath},
+				}
+				return applyOp("grub-mkconfig", j, func() error {
 					return grub.Apply(sec.applyPath)
 				}, nil)
 			},

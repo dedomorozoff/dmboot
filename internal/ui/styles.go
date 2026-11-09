@@ -40,6 +40,12 @@ var (
 			Foreground(lip.Color("8")).
 			Padding(0, 1)
 
+	badgeDry = lip.NewStyle().
+			Bold(true).
+			Foreground(lip.Color("15")).
+			Background(lip.Color("1")).
+			Padding(0, 1)
+
 	warnStyle = lip.NewStyle().
 			Bold(true).
 			Foreground(lip.Color("15")).

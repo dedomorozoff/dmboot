@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 
@@ -13,9 +14,22 @@ import (
 	"dmboot/internal/ui"
 )
 
+// version is overridden at build time: -ldflags "-X main.version=v1.0.0".
+var version = "dev"
+
 func main() {
-	// Debug/print mode: dump what we detected, no TUI.
-	if len(os.Args) > 1 && os.Args[1] == "--print" {
+	dry := flag.Bool("dry-run", false, "показывать действия, не выполняя их")
+	doPrint := flag.Bool("print", false, "дамп конфигурации в JSON без TUI")
+	showVersion := flag.Bool("version", false, "показать версию и выйти")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("dmboot", version)
+		return
+	}
+	ui.SetDryRun(*dry)
+
+	if *doPrint {
 		if err := printReport(); err != nil {
 			fmt.Fprintln(os.Stderr, "dmboot:", err)
 			os.Exit(1)

@@ -21,6 +21,7 @@ type Entry struct {
 // Info is a snapshot of the UEFI boot configuration.
 type Info struct {
 	CurrentBoot string   // BootCurrent
+	BootNext    string   // BootNext, empty when unset
 	Timeout     int      // seconds; -1 when unset
 	Order       []string // BootOrder, most preferred first
 	Entries     []Entry
@@ -65,6 +66,8 @@ func parse(s string) (*Info, error) {
 		switch {
 		case strings.HasPrefix(line, "BootCurrent:"):
 			info.CurrentBoot = strings.TrimSpace(strings.TrimPrefix(line, "BootCurrent:"))
+		case strings.HasPrefix(line, "BootNext:"):
+			info.BootNext = strings.TrimSpace(strings.TrimPrefix(line, "BootNext:"))
 		case strings.HasPrefix(line, "Timeout:"):
 			info.Timeout = parseTimeout(line)
 		case strings.HasPrefix(line, "BootOrder:"):
@@ -178,6 +181,9 @@ func SetActive(num string, active bool) error {
 func SetBootNext(num string) error {
 	return run("-n", num)
 }
+
+// Run executes efibootmgr with raw arguments (used by the undo machinery).
+func Run(args ...string) error { return run(args...) }
 
 // CreateEntry adds a new boot entry pointing at an .efi loader located on
 // the given disk/partition. loaderPath uses UEFI backslash notation,
