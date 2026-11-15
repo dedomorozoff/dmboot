@@ -19,6 +19,7 @@ type Part struct {
 	Path        string   `json:"path"`
 	FSType      string   `json:"fstype"`
 	PartType    string   `json:"parttypename"`
+	PartTypeID  string   `json:"parttypeid"`
 	Size        string   `json:"size"`
 	PartN       int      `json:"partn"`
 	Parent      string   `json:"pkname"`
@@ -36,27 +37,34 @@ func (p Part) DiskPath() string {
 
 // Loader is an installed bootloader found on disk.
 type Loader struct {
-	Kind string // grub, grub-config, systemd-boot, limine, refind, windows, freebsd, openbsd, netbsd
-	Path string
-	ESP  string // mountpoint of the ESP the file was found on ("" for grub on root)
+	Kind        string // grub, grub-config, systemd-boot, limine, refind, windows, freebsd, openbsd, netbsd
+	Path        string
+	ESP         string   // mountpoint of the ESP the file was found on ("" for grub on root)
+	MenuTitles  []string // pre-parsed menu entry titles (for scanned/external configs)
+	ConfigText  string   // pre-read config text when source may be unmounted
+	DefaultHint string   // current default setting (e.g. GRUB_DEFAULT value)
+	SourceDev   string   // device path of partition this was scanned from (e.g. /dev/sdb1)
 }
 
 // BSDPart is a detected BSD partition.
 type BSDPart struct {
-	Path     string
-	FSType   string
-	PartType string
-	Size     string
+	Path       string
+	FSType     string
+	PartType   string
+	PartTypeID string
+	Size       string
+	OS         string // "freebsd", "openbsd", "netbsd"
 }
 
 // Report is the result of a full system scan.
 type Report struct {
-	ESPs     []string // mountpoints of EFI System Partitions
-	ESPParts []Part   // partition devices backing ESPs (for efibootmgr -d/-p)
-	Loaders  []Loader
-	HasWin   bool
-	BSDParts []BSDPart
-	Disks    []Part
+	ESPs      []string // mountpoints of EFI System Partitions
+	ESPParts  []Part   // partition devices backing ESPs (for efibootmgr -d/-p)
+	Loaders   []Loader
+	HasWin    bool
+	BSDParts  []BSDPart
+	Disks     []Part
+	BootParts []Part // unmounted partitions that may contain boot configs
 }
 
 // Scan collects everything dmboot needs for its dashboards.
@@ -81,10 +89,23 @@ func Scan() (*Report, error) {
 		// BSD partitions (FreeBSD/OpenBSD/NetBSD disklabels, UFS).
 		pt := strings.ToLower(p.PartType)
 		fs := strings.ToLower(p.FSType)
-		if strings.Contains(pt, "bsd") || fs == "ufs" {
+		ptid := strings.ToLower(p.PartTypeID)
+		if strings.Contains(pt, "bsd") || fs == "ufs" ||
+			strings.Contains(ptid, "516e7cb") || strings.Contains(ptid, "freebsd") ||
+			strings.Contains(ptid, "free-openbsd") || strings.Contains(ptid, "free-netbsd") ||
+			strings.Contains(ptid, "netbsd") || strings.Contains(ptid, "openbsd") {
 			rep.BSDParts = append(rep.BSDParts, BSDPart{
-				Path: p.Path, FSType: p.FSType, PartType: p.PartType, Size: p.Size,
+				Path:       p.Path,
+				FSType:     p.FSType,
+				PartType:   p.PartType,
+				PartTypeID: p.PartTypeID,
+				Size:       p.Size,
+				OS:         bsdOSName(p.PartTypeID, p.FSType),
 			})
+		}
+		// unmounted partitions that may contain bootloader configs (other OSes)
+		if p.Path != "" && p.FSType != "" && !hasMount(p) && isBootCandidate(p) {
+			rep.BootParts = append(rep.BootParts, p)
 		}
 	})
 
@@ -111,7 +132,7 @@ func Scan() (*Report, error) {
 
 func lsblk() ([]Part, error) {
 	out, err := exec.Command("lsblk", "--json",
-		"-o", "NAME,PATH,FSTYPE,PARTTYPENAME,SIZE,MOUNTPOINTS,PARTN,PKNAME").Output()
+		"-o", "NAME,PATH,FSTYPE,PARTTYPENAME,PARTTYPEID,SIZE,MOUNTPOINTS,PARTN,PKNAME").Output()
 	if err != nil {
 		return nil, err
 	}
@@ -217,4 +238,158 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func hasMount(p Part) bool {
+	for _, mp := range p.MountPoints {
+		if mp != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isBootCandidate(p Part) bool {
+	fs := strings.ToLower(p.FSType)
+	pt := strings.ToLower(p.PartType)
+	ptid := strings.ToLower(p.PartTypeID)
+	if fs == "swap" || fs == "" || fs == "crypto_luks" || fs == "lvm2_member" {
+		return false
+	}
+	switch fs {
+	case "ext4", "ext3", "ext2", "xfs", "btrfs", "f2fs", "vfat", "ntfs", "ufs", "zfs":
+		return true
+	}
+	if strings.Contains(pt, "efi") || strings.Contains(pt, "linux") ||
+		strings.Contains(pt, "bsd") || strings.Contains(ptid, "freebsd") ||
+		strings.Contains(ptid, "netbsd") || strings.Contains(ptid, "openbsd") {
+		return true
+	}
+	return false
+}
+
+func bsdOSName(ptid, fs string) string {
+	s := strings.ToLower(ptid + " " + fs)
+	switch {
+	case strings.Contains(s, "freebsd") || strings.Contains(s, "freebsd-ufs") || strings.Contains(s, "516e7cb"):
+		return "freebsd"
+	case strings.Contains(s, "openbsd"):
+		return "openbsd"
+	case strings.Contains(s, "netbsd"):
+		return "netbsd"
+	}
+	return ""
+}
+
+// ProbeRoot looks for bootloader configs inside a mounted filesystem root
+// (e.g. another OS partition mounted at /mnt/ubuntu).
+func ProbeRoot(root string) []Loader {
+	var loaders []Loader
+	checks := []struct {
+		kind string
+		rels []string
+	}{
+		{"grub-config", []string{"boot/grub/grub.cfg", "grub/grub.cfg", "boot/grub2/grub.cfg", "grub2/grub.cfg"}},
+		{"limine", []string{"boot/limine.conf", "limine.conf"}},
+		{"systemd-boot", []string{"boot/loader/loader.conf", "loader/loader.conf"}},
+		{"freebsd", []string{"boot/loader.conf"}},
+	}
+	seenPath := map[string]bool{}
+	add := func(kind, p string) {
+		if seenPath[p] {
+			return
+		}
+		seenPath[p] = true
+		l := Loader{Kind: kind, Path: p, ESP: root}
+		if b, err := os.ReadFile(p); err == nil {
+			l.ConfigText = string(b)
+			if kind == "grub-config" || strings.HasSuffix(p, "grub.cfg") {
+				l.MenuTitles = parseGrubMenuTitles(l.ConfigText)
+				l.DefaultHint = readGrubDefaultHint(root)
+			}
+		}
+		loaders = append(loaders, l)
+	}
+	for _, c := range checks {
+		for _, rel := range c.rels {
+			p := filepath.Join(root, rel)
+			if fileExists(p) {
+				add(c.kind, p)
+				break
+			}
+		}
+	}
+	espProbes := []struct {
+		kind string
+		rels []string
+	}{
+		{"grub", []string{"EFI/GRUB/grubx64.efi", "EFI/grub/grubx64.efi", "EFI/ubuntu/grubx64.efi"}},
+		{"systemd-boot", []string{"loader/loader.conf", "EFI/systemd/systemd-bootx64.efi"}},
+		{"limine", []string{"limine.conf", "EFI/BOOT/LIMINE.EFI", "EFI/limine/limine.efi"}},
+		{"windows", []string{"EFI/Microsoft/Bootmgfw.efi"}},
+		{"freebsd", []string{"boot/loader.conf", "boot/kernel/kernel", "boot/defaults/loader.conf"}},
+	}
+	for _, pr := range espProbes {
+		for _, rel := range pr.rels {
+			p := filepath.Join(root, rel)
+			if fileExists(p) {
+				add(pr.kind, p)
+				break
+			}
+		}
+	}
+	return loaders
+}
+
+func parseGrubMenuTitles(text string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "menuentry ") {
+			continue
+		}
+		rest := strings.TrimPrefix(line, "menuentry ")
+		var title string
+		if strings.HasPrefix(rest, "'") {
+			if i := strings.Index(rest[1:], "'"); i >= 0 {
+				title = rest[1 : 1+i]
+			}
+		} else if strings.HasPrefix(rest, "\"") {
+			if i := strings.Index(rest[1:], "\""); i >= 0 {
+				title = rest[1 : 1+i]
+			}
+		}
+		if title != "" {
+			out = append(out, title)
+		}
+	}
+	return out
+}
+
+func readGrubDefaultHint(root string) string {
+	for _, p := range []string{
+		filepath.Join(root, "etc", "default", "grub"),
+		filepath.Join(root, "boot", "grub", "grubenv"),
+	} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "GRUB_DEFAULT=") {
+				v := strings.TrimPrefix(line, "GRUB_DEFAULT=")
+				v = strings.Trim(v, "\"'")
+				return v
+			}
+			if strings.HasPrefix(line, "saved_entry=") {
+				v := strings.TrimPrefix(line, "saved_entry=")
+				v = strings.Trim(v, "\"'")
+				if v != "" {
+					return v
+				}
+			}
+		}
+	}
+	return ""
 }

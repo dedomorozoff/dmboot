@@ -11,6 +11,7 @@ import (
 
 	"dmboot/internal/detect"
 	"dmboot/internal/efi"
+	"dmboot/internal/freebsd"
 	"dmboot/internal/grub"
 	"dmboot/internal/i18n"
 	"dmboot/internal/journal"
@@ -21,13 +22,18 @@ import (
 
 // loaderSection is one configurable bootloader found on the system.
 type loaderSection struct {
-	kind      string // "grub" | "systemd-boot" | "limine"
-	title     string
-	kv        *kvfile.File
-	applyPath string // grub.cfg to regenerate (grub only)
-	entries   []sdboot.Entry
-	loadErr   error
-	dirty     map[string]bool
+	kind        string // "grub" | "systemd-boot" | "limine"
+	title       string
+	kv          *kvfile.File
+	applyPath   string // grub.cfg to regenerate (grub only)
+	entries     []sdboot.Entry
+	grubEntries []grub.MenuEntry
+	loadErr     error
+	dirty       map[string]bool
+	external    bool
+	sourceDev   string
+	cfgRel      string // grub.cfg path relative to source device root (external)
+	defaultHint string
 }
 
 func (s *loaderSection) markDirty(key string) {
@@ -68,18 +74,30 @@ func (m *appModel) buildSections() {
 	for _, l := range m.scan.Loaders {
 		var sec *loaderSection
 		switch l.Kind {
-		case "grub":
-			if seen["grub"] {
+		case "grub", "grub-config":
+			key := "grub:" + l.Path
+			if l.MenuTitles != nil {
+				key = "grubext:" + l.Path
+			}
+			if seen[key] {
 				continue
 			}
-			seen["grub"] = true
-			sec = grubSection("/boot/grub")
-		case "grub-config":
-			if seen["grub"] {
-				continue
+			// allow multiple grub sources if external scanned ones
+			if l.MenuTitles == nil {
+				if seen["grub-local"] {
+					continue
+				}
+				seen["grub-local"] = true
+				seen[key] = true
+				if strings.HasSuffix(l.Path, "grub.cfg") {
+					sec = grubSectionFromLoader(filepath.Dir(l.Path), l.Path, l)
+				} else {
+					sec = grubSectionFromLoader(filepath.Dir(l.Path), "", l)
+				}
+			} else {
+				seen[key] = true
+				sec = grubSectionFromLoader(filepath.Dir(l.Path), l.Path, l)
 			}
-			seen["grub"] = true
-			sec = grubSection("")
 		case "systemd-boot":
 			if seen["systemd-boot"] {
 				continue
@@ -97,6 +115,22 @@ func (m *appModel) buildSections() {
 				title: "Limine (" + conf + ")",
 				kv:    limine.Load(conf),
 			}
+		case "freebsd":
+			if seen["freebsd:"+l.Path] {
+				continue
+			}
+			seen["freebsd:"+l.Path] = true
+			root := freebsd.InferRoot(l.Path)
+			sec = &loaderSection{
+				kind:  "freebsd",
+				title: "FreeBSD (" + l.Path + ")",
+				kv:    freebsd.LoadConf(l.Path),
+			}
+			if root != "" {
+				for _, e := range freebsd.ReadEntries(root) {
+					sec.entries = append(sec.entries, sdboot.Entry{Title: e.Name, Path: e.Source})
+				}
+			}
 		}
 		if sec != nil {
 			m.sections = append(m.sections, sec)
@@ -104,23 +138,87 @@ func (m *appModel) buildSections() {
 	}
 }
 
-func grubSection(grubDir string) *loaderSection {
-	kv, err := grub.Load(grub.DefaultConf)
-	if err != nil {
-		return nil // no /etc/default/grub → nothing to configure
-	}
-	cfg := grub.DefaultCfg
-	if grubDir != "" {
-		if p := filepath.Join(grubDir, "grub.cfg"); fileExists(p) {
-			cfg = p
+func grubSectionFromLoader(grubDir, cfgHint string, l detect.Loader) *loaderSection {
+	cfg := ""
+	if cfgHint != "" && strings.HasSuffix(cfgHint, "grub.cfg") {
+		if fileExists(cfgHint) {
+			cfg = cfgHint
+		} else if len(l.MenuTitles) > 0 || l.ConfigText != "" {
+			cfg = cfgHint // external, may not exist on disk now
 		}
 	}
-	return &loaderSection{
+	if cfg == "" {
+		cfg = findGrubCfg(grubDir)
+	}
+	kv, err := grub.Load(grub.DefaultConf)
+	if err != nil && cfg == "" && len(l.MenuTitles) == 0 {
+		return nil
+	}
+	sec := &loaderSection{
 		kind:      "grub",
-		title:     "GRUB (" + grub.DefaultConf + ")",
+		title:     "GRUB",
 		kv:        kv,
 		applyPath: cfg,
 	}
+	if kv != nil {
+		sec.title = "GRUB (" + grub.DefaultConf + ")"
+	} else if cfg != "" {
+		sec.title = "GRUB (" + cfg + ")"
+		sec.kv = kvfile.New(grub.DefaultConf, "=", true, true)
+	}
+	if len(l.MenuTitles) > 0 {
+		for _, t := range l.MenuTitles {
+			sec.grubEntries = append(sec.grubEntries, grub.MenuEntry{Title: t})
+		}
+		sec.external = true
+		sec.sourceDev = l.SourceDev
+		if l.Path != "" {
+			// Path was like /tmp/.../boot/grub/grub.cfg while mounted; store relative tail
+			if i := strings.Index(l.Path, "/boot/grub/"); i >= 0 {
+				sec.cfgRel = l.Path[i:]
+			} else if i := strings.Index(l.Path, "/grub/grub.cfg"); i >= 0 {
+				sec.cfgRel = l.Path[i:]
+			} else {
+				sec.cfgRel = "/boot/grub/grub.cfg"
+			}
+		}
+	} else if cfg != "" && fileExists(cfg) {
+		if ents, err := grub.ParseMenuEntries(cfg); err == nil {
+			sec.grubEntries = ents
+		}
+	}
+	if sec.external {
+		sec.title = fmt.Sprintf("GRUB (%s)", l.SourceDev)
+	}
+	sec.defaultHint = l.DefaultHint
+	if sec.defaultHint == "" && sec.kv != nil {
+		if v, ok := sec.kv.Get(grub.KeyDefault); ok {
+			sec.defaultHint = v
+		}
+	}
+	return sec
+}
+
+func findGrubCfg(grubDir string) string {
+	var cands []string
+	if grubDir != "" {
+		cands = append(cands, filepath.Join(grubDir, "grub.cfg"))
+	}
+	cands = append(cands,
+		"/boot/grub/grub.cfg",
+		"/boot/grub2/grub.cfg",
+		"/boot/efi/EFI/grub/grub.cfg",
+		"/boot/efi/EFI/GRUB/grub.cfg",
+	)
+	if matches, _ := filepath.Glob("/boot/efi/EFI/*/grub.cfg"); len(matches) > 0 {
+		cands = append(cands, matches...)
+	}
+	for _, p := range cands {
+		if fileExists(p) {
+			return p
+		}
+	}
+	return ""
 }
 
 func sdbootSection(loaderPath string) *loaderSection {
@@ -183,14 +281,14 @@ func (m *appModel) loaderRows() []row {
 			)
 		case "systemd-boot":
 			rows = append(rows,
-				setting(sec, i, "default", i18n.T("default (entry file name or @saved)"), false, false),
+				setting(sec, i, "default", i18n.T("Default entry (file name, e.g. arch.conf, or @saved)"), false, false),
 				setting(sec, i, "timeout", i18n.T("timeout (seconds)"), true, false),
 				row{sec: sec, secIdx: i, kind: rowSave, label: i18n.T("[Save loader.conf]")},
 			)
 		case "limine":
 			rows = append(rows,
 				setting(sec, i, "timeout", i18n.T("timeout (seconds)"), true, false),
-				setting(sec, i, "default_entry", "default_entry", false, false),
+				setting(sec, i, "default_entry", i18n.T("Default menu entry (number or name)"), false, false),
 				row{sec: sec, secIdx: i, kind: rowSave, label: i18n.T("[Save limine.conf]")},
 			)
 		}

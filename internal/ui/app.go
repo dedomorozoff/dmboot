@@ -13,13 +13,14 @@ import (
 	lip "charm.land/lipgloss/v2"
 
 	"dmboot/internal/detect"
+	"dmboot/internal/devices"
 	"dmboot/internal/efi"
 	"dmboot/internal/i18n"
 	"dmboot/internal/journal"
 )
 
 // New returns the root model of the application.
-func New() tea.Model { return &appModel{} }
+func New() tea.Model { return &appModel{simpleMode: true} }
 
 // dryRun disables all mutations; operations are only journaled.
 var dryRun bool
@@ -34,6 +35,7 @@ const (
 	modeConfirm
 	modeInput
 	modeCreate
+	modeDevice
 )
 
 type appModel struct {
@@ -49,6 +51,11 @@ type appModel struct {
 	cursor     int // tab 0 cursor
 	loadCursor int // tab 1 cursor
 
+	simpleMode     bool
+	simpleCursor   int
+	pendingDefault string
+	pendingApply   *confirmAction
+
 	sections []*loaderSection
 
 	mode           mode
@@ -58,6 +65,7 @@ type appModel struct {
 	inputCursor    int
 
 	createCursor int // cursor in the "add entry" modal
+	deviceCursor int
 
 	probing  bool // os-prober is running
 	probes   []detect.OSProbe
@@ -188,8 +196,12 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.mode = modeNormal
 		if msg.err != nil {
 			m.status, m.statusErr = "✗ "+msg.desc+": "+msg.err.Error(), true
+			m.pendingDefault = ""
+			m.pendingApply = nil
 		} else {
 			m.status, m.statusErr = "✓ "+msg.desc, false
+			m.pendingDefault = ""
+			m.pendingApply = nil
 			if msg.onSuccess != nil {
 				msg.onSuccess()
 			}
@@ -203,6 +215,32 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status, m.statusErr = "✗ "+i18n.T("os-prober")+": "+msg.err.Error(), true
 		} else {
 			m.status, m.statusErr = "✓ "+fmt.Sprintf(i18n.T("os-prober: %d systems found"), len(msg.probes)), false
+		}
+
+	case deviceScannedMsg:
+		if msg.err != nil {
+			m.status, m.statusErr = "✗ "+fmt.Sprintf(i18n.T("scan device %s"), msg.part.Path)+": "+msg.err.Error(), true
+		} else if len(msg.loaders) == 0 {
+			m.status, m.statusErr = fmt.Sprintf(i18n.T("No boot configs found on %s"), msg.part.Path), false
+		} else {
+			if m.scan == nil {
+				m.scan = &detect.Report{}
+			}
+			for _, l := range msg.loaders {
+				dup := false
+				for _, e := range m.scan.Loaders {
+					if e.Kind == l.Kind && e.Path == l.Path {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					m.scan.Loaders = append(m.scan.Loaders, l)
+				}
+			}
+			m.buildSections()
+			devices.Add(msg.part.Path)
+			m.status, m.statusErr = "✓ "+fmt.Sprintf(i18n.T("Found %d boot config(s) on %s"), len(msg.loaders), msg.part.Path), false
 		}
 
 	case undoDoneMsg:
@@ -221,6 +259,8 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateInput(msg)
 		case modeCreate:
 			return m.updateCreate(msg)
+		case modeDevice:
+			return m.updateDevice(msg)
 		default:
 			return m.updateNormal(msg)
 		}
@@ -229,6 +269,9 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *appModel) updateNormal(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.simpleMode {
+		return m.updateSimple(msg)
+	}
 	switch msg.String() {
 	case "q", "ctrl+c":
 		return m, tea.Quit
@@ -245,6 +288,11 @@ func (m *appModel) updateNormal(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "1", "2", "3":
 		m.tab, m.status = int(msg.String()[0]-'1'), ""
+		return m, nil
+
+	case "A":
+		m.simpleMode = true
+		m.status = ""
 		return m, nil
 
 	case "L":
@@ -361,6 +409,7 @@ func (m *appModel) updateConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	case "n", "esc", "q":
 		m.pendingConfirm, m.mode = nil, modeNormal
+		m.pendingDefault = ""
 	}
 	return m, nil
 }
@@ -744,6 +793,11 @@ func (m *appModel) render() string {
 		return m.renderInput()
 	case modeCreate:
 		return m.renderCreate()
+	case modeDevice:
+		return m.renderDevice()
+	}
+	if m.simpleMode {
+		return m.renderSimple()
 	}
 	if m.tab == 0 {
 		return m.renderEntries()

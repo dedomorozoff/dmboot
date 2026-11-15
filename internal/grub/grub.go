@@ -3,9 +3,11 @@
 package grub
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"dmboot/internal/i18n"
@@ -43,4 +45,39 @@ func Apply(cfgPath string) error {
 		return fmt.Errorf("grub-mkconfig: %s", strings.TrimSpace(msg))
 	}
 	return nil
+}
+
+// MenuEntry is a boot menu entry parsed from grub.cfg.
+type MenuEntry struct {
+	Title string
+	ID    string
+}
+
+// ParseMenuEntries extracts menuentry titles/ids from grub.cfg (best-effort).
+func ParseMenuEntries(cfgPath string) ([]MenuEntry, error) {
+	f, err := os.Open(cfgPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	reQuoted := regexp.MustCompile(`^\s*menuentry\s+(['"])(.*?)\1`)
+	reID := regexp.MustCompile(`--id\s+(['"])(.*?)\1`)
+	var out []MenuEntry
+	sc := bufio.NewScanner(f)
+	buf := make([]byte, 0, 64*1024)
+	sc.Buffer(buf, 1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		m := reQuoted.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		title := m[2]
+		id := ""
+		if im := reID.FindStringSubmatch(line); im != nil {
+			id = im[2]
+		}
+		out = append(out, MenuEntry{Title: title, ID: id})
+	}
+	return out, sc.Err()
 }
