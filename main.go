@@ -52,16 +52,11 @@ func main() {
 }
 
 func printReport() error {
-	if efi.Available() {
-		info, err := efi.Read()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "dmboot:", err)
-		} else {
-			b, _ := json.MarshalIndent(info, "", "  ")
-			fmt.Println(string(b))
-		}
+	if info, err := efi.Read(); err != nil {
+		fmt.Fprintln(os.Stderr, "dmboot:", err)
 	} else {
-		fmt.Println("efibootmgr unavailable (not UEFI?)")
+		b, _ := json.MarshalIndent(info, "", "  ")
+		fmt.Println(string(b))
 	}
 	rep, err := detect.Scan()
 	if err != nil {

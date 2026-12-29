@@ -67,3 +67,13 @@ func TestLastUndoableAndMark(t *testing.T) {
 		t.Error("want nothing undoable")
 	}
 }
+
+func TestDryRunEntriesAreNotUndoable(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "history.jsonl")
+	Append(p, Entry{Time: time.Now(), Desc: "real", Undo: []string{"-t", "5"}})
+	Append(p, Entry{Time: time.Now(), Desc: "dry", Undo: []string{"-t", "1"}, Dry: true})
+	i, e, ok := LastUndoable(p)
+	if !ok || e.Desc != "real" || i != 0 {
+		t.Fatalf("got i=%d e=%+v ok=%v, want real entry", i, e, ok)
+	}
+}

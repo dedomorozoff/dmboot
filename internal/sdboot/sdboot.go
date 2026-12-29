@@ -70,9 +70,13 @@ func ReadEntries(esp string) ([]Entry, error) {
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			key, val, _ := strings.Cut(line, " ")
-			val = strings.TrimSpace(val)
-			switch strings.TrimSpace(key) {
+			idx := strings.IndexAny(line, " \t")
+			if idx < 0 {
+				continue
+			}
+			key := strings.TrimSpace(line[:idx])
+			val := strings.TrimSpace(line[idx+1:])
+			switch key {
 			case "title":
 				e.Title = val
 			case "linux":

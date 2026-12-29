@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 	lip "charm.land/lipgloss/v2"
@@ -17,6 +18,7 @@ import (
 	"dmboot/internal/efi"
 	"dmboot/internal/i18n"
 	"dmboot/internal/journal"
+	"dmboot/internal/kvfile"
 )
 
 // New returns the root model of the application.
@@ -54,9 +56,13 @@ type appModel struct {
 	simpleMode     bool
 	simpleCursor   int
 	pendingDefault string
+	pendingLabel   string
+	pendingCursor  int
 	pendingApply   *confirmAction
 
-	sections []*loaderSection
+	sections      []*loaderSection
+	sectionsStale bool // scan results arrived while edits were dirty
+	applying      bool // an applyOp command is in flight
 
 	mode           mode
 	pendingConfirm *confirmAction
@@ -147,11 +153,16 @@ func refreshAll() tea.Cmd {
 
 // applyOp runs a mutating operation in the background and reports the
 // outcome via opDoneMsg. Requires root. When j is non-nil, the operation
-// is recorded in the journal (on success, or as dry-run entry).
+// is recorded in the journal (on success, or as dry-run entry). Entries
+// with no forward/undo/file effect (e.g. a save that changed nothing) are
+// not appended.
 func applyOp(desc string, j *journal.Entry, fn func() error, onSuccess func()) tea.Cmd {
 	return func() tea.Msg {
+		journalable := func() bool {
+			return j != nil && (len(j.Forward) > 0 || len(j.Undo) > 0 || j.File != nil)
+		}
 		if dryRun {
-			if j != nil {
+			if journalable() {
 				j.Time, j.Desc, j.Dry = time.Now(), desc, true
 				_ = journal.Append(journal.Path(), *j)
 			}
@@ -161,11 +172,61 @@ func applyOp(desc string, j *journal.Entry, fn func() error, onSuccess func()) t
 			return opDoneMsg{desc: desc, err: errors.New(i18n.T("root required (run sudo dmboot)"))}
 		}
 		err := fn()
-		if err == nil && j != nil {
-			j.Time, j.Desc = time.Now(), desc
-			_ = journal.Append(journal.Path(), *j)
+		if j != nil {
+			if err == nil && len(j.Forward) == 0 && len(j.Undo) == 0 && j.File == nil {
+				// No-op operation (e.g. config already matched): nothing to log.
+			} else if err == nil || j.File != nil {
+				// Record file changes that happened before a later step
+				// failed (e.g. saved config, then grub-mkconfig failed) so
+				// undo can still restore the file.
+				j.Time, j.Desc = time.Now(), desc
+				_ = journal.Append(journal.Path(), *j)
+			}
 		}
 		return opDoneMsg{desc: desc, err: err, onSuccess: onSuccess}
+	}
+}
+
+// startOp marks an operation as in flight so scan results do not rebuild the
+// sections that the operation's callbacks refer to.
+func (m *appModel) startOp(desc string, j *journal.Entry, fn func() error, onSuccess func()) tea.Cmd {
+	m.applying = true
+	return applyOp(desc, j, fn, onSuccess)
+}
+
+// saveConfigFile saves content with a unique per-save backup and records the
+// exact backup path in the journal entry. If the file already matches
+// content nothing is written and j.File is cleared so no no-op is journaled.
+func saveConfigFile(j *journal.Entry, path, content string) error {
+	backup, changed, err := kvfile.SaveWithBackupUnique(path, content)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		j.File = nil
+		return nil
+	}
+	j.File = &journal.FileChange{Path: path, Backup: backup}
+	return nil
+}
+
+// requestSectionsRebuild refreshes the bootloader sections from the latest
+// scan unless the user has unsaved edits; in that case the rebuild is
+// deferred until those edits are saved or discarded.
+func (m *appModel) requestSectionsRebuild() {
+	if m.anyDirty() || m.applying || m.mode != modeNormal ||
+		m.pendingApply != nil || m.pendingLabel != "" {
+		m.sectionsStale = true
+		return
+	}
+	m.buildSections()
+	m.sectionsStale = false
+}
+
+func (m *appModel) rebuildStaleSections() {
+	if m.sectionsStale && !m.anyDirty() && !m.applying && m.mode == modeNormal {
+		m.buildSections()
+		m.sectionsStale = false
 	}
 }
 
@@ -188,24 +249,26 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case scanDoneMsg:
 		m.scan, m.scanErr = msg.rep, msg.err
-		if !m.anyDirty() {
-			m.buildSections()
-		}
+		m.requestSectionsRebuild()
 
 	case opDoneMsg:
+		m.applying = false
 		m.mode = modeNormal
 		if msg.err != nil {
 			m.status, m.statusErr = "✗ "+msg.desc+": "+msg.err.Error(), true
 			m.pendingDefault = ""
+			m.pendingLabel = ""
 			m.pendingApply = nil
 		} else {
 			m.status, m.statusErr = "✓ "+msg.desc, false
 			m.pendingDefault = ""
+			m.pendingLabel = ""
 			m.pendingApply = nil
 			if msg.onSuccess != nil {
 				msg.onSuccess()
 			}
 		}
+		m.rebuildStaleSections()
 		return m, loadBoot()
 
 	case osProberMsg:
@@ -220,36 +283,54 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case deviceScannedMsg:
 		if msg.err != nil {
 			m.status, m.statusErr = "✗ "+fmt.Sprintf(i18n.T("scan device %s"), msg.part.Path)+": "+msg.err.Error(), true
-		} else if len(msg.loaders) == 0 {
-			m.status, m.statusErr = fmt.Sprintf(i18n.T("No boot configs found on %s"), msg.part.Path), false
-		} else {
-			if m.scan == nil {
-				m.scan = &detect.Report{}
-			}
-			for _, l := range msg.loaders {
-				dup := false
-				for _, e := range m.scan.Loaders {
-					if e.Kind == l.Kind && e.Path == l.Path {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					m.scan.Loaders = append(m.scan.Loaders, l)
-				}
-			}
-			m.buildSections()
-			devices.Add(msg.part.Path)
-			m.status, m.statusErr = "✓ "+fmt.Sprintf(i18n.T("Found %d boot config(s) on %s"), len(msg.loaders), msg.part.Path), false
+			break
 		}
+		if m.scan == nil {
+			m.scan = &detect.Report{}
+		}
+		// Drop all previous results for this device so rescans that find
+		// fewer (or zero) configs don't leave stale entries behind.
+		kept := m.scan.Loaders[:0]
+		for _, e := range m.scan.Loaders {
+			if e.SourceDev == msg.part.Path {
+				continue
+			}
+			kept = append(kept, e)
+		}
+		m.scan.Loaders = kept
+		if len(msg.loaders) == 0 {
+			m.requestSectionsRebuild()
+			m.status, m.statusErr = fmt.Sprintf(i18n.T("No boot configs found on %s"), msg.part.Path), false
+			break
+		}
+		for _, l := range msg.loaders {
+			dup := false
+			for _, e := range m.scan.Loaders {
+				if l.SourceDev != "" && e.SourceDev == l.SourceDev &&
+					e.Kind == l.Kind && e.Rel == l.Rel {
+					dup = true
+					break
+				}
+				if e.Kind == l.Kind && e.Path == l.Path {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				m.scan.Loaders = append(m.scan.Loaders, l)
+			}
+		}
+		m.requestSectionsRebuild()
+		devices.Add(msg.part.Path)
+		m.status, m.statusErr = "✓ "+fmt.Sprintf(i18n.T("Found %d boot config(s) on %s"), len(msg.loaders), msg.part.Path), false
 
 	case undoDoneMsg:
 		if msg.err != nil {
 			m.status, m.statusErr = "✗ "+msg.desc+": "+msg.err.Error(), true
-		} else {
-			m.status, m.statusErr = "✓ "+msg.desc, false
+			return m, nil
 		}
-		return m, loadBoot()
+		m.status, m.statusErr = "✓ "+msg.desc, false
+		return m, refreshAll()
 
 	case tea.KeyPressMsg:
 		switch m.mode {
@@ -348,7 +429,7 @@ func (m *appModel) updateEntries(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				Forward: activeArgs(it.Num, !it.Active),
 				Undo:    activeArgs(it.Num, it.Active),
 			}
-			return m, applyOp(
+			return m, m.startOp(
 				fmt.Sprintf(i18n.T("toggle Boot%s"), it.Num), j, func() error {
 					return efi.SetActive(it.Num, !it.Active)
 				}, nil)
@@ -363,7 +444,7 @@ func (m *appModel) updateEntries(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				Forward: []string{"-n", it.Num},
 				Undo:    undo,
 			}
-			return m, applyOp(
+			return m, m.startOp(
 				fmt.Sprintf(i18n.T("BootNext Boot%s"), it.Num), j, func() error {
 					return efi.SetBootNext(it.Num)
 				}, nil)
@@ -387,7 +468,7 @@ func (m *appModel) updateEntries(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					j := &journal.Entry{
 						Forward: []string{"-b", num, "-B"},
 					}
-					return applyOp(fmt.Sprintf(i18n.T("delete Boot%s"), num), j, func() error {
+					return m.startOp(fmt.Sprintf(i18n.T("delete Boot%s"), num), j, func() error {
 						return efi.Delete(num)
 					}, nil)
 				},
@@ -410,36 +491,82 @@ func (m *appModel) updateConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "n", "esc", "q":
 		m.pendingConfirm, m.mode = nil, modeNormal
 		m.pendingDefault = ""
+		m.pendingLabel = ""
+		m.rebuildStaleSections()
 	}
 	return m, nil
 }
 
+const maxInputRunes = 64
+
 func (m *appModel) updateInput(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	buf := []rune(m.inputBuf)
+	cur := m.inputCursor
+	if cur < 0 {
+		cur = 0
+	}
+	if cur > len(buf) {
+		cur = len(buf)
+	}
 	switch msg.String() {
 	case "esc":
 		m.pendingInput, m.mode = nil, modeNormal
+		m.rebuildStaleSections()
 		return m, nil
 	case "enter":
 		return m.submitInput()
-	case "backspace", "delete", "ctrl+h":
-		if m.inputCursor > 0 {
-			i := m.inputCursor - 1
-			m.inputBuf = m.inputBuf[:i] + m.inputBuf[i+1:]
-			m.inputCursor--
+	case "backspace", "ctrl+h":
+		if cur > 0 {
+			buf = append(buf[:cur-1], buf[cur:]...)
+			m.inputBuf = string(buf)
+			m.inputCursor = cur - 1
+		}
+	case "delete", "ctrl+d":
+		if cur < len(buf) {
+			buf = append(buf[:cur], buf[cur+1:]...)
+			m.inputBuf = string(buf)
 		}
 	case "left":
-		if m.inputCursor > 0 {
-			m.inputCursor--
+		if cur > 0 {
+			m.inputCursor = cur - 1
 		}
 	case "right":
-		if m.inputCursor < len(m.inputBuf) {
-			m.inputCursor++
+		if cur < len(buf) {
+			m.inputCursor = cur + 1
 		}
+	case "home", "ctrl+a":
+		m.inputCursor = 0
+	case "end", "ctrl+e":
+		m.inputCursor = len(buf)
 	default:
-		if s := msg.String(); len(s) > 0 && len([]rune(s)) == 1 && s[0] >= 32 &&
-			len(m.inputBuf) < 64 {
-			m.inputBuf = m.inputBuf[:m.inputCursor] + s + m.inputBuf[m.inputCursor:]
-			m.inputCursor++
+		k := msg.Key()
+		if k.Mod&(tea.ModCtrl|tea.ModAlt|tea.ModMeta) != 0 {
+			return m, nil
+		}
+		text := k.Text
+		if text == "" {
+			if k.Code == tea.KeySpace {
+				text = " "
+			} else if unicode.IsPrint(k.Code) {
+				text = string(k.Code)
+			}
+		}
+		var added []rune
+		for _, r := range text {
+			if unicode.IsPrint(r) {
+				added = append(added, r)
+			}
+		}
+		if room := maxInputRunes - len(buf); room > 0 && len(added) > 0 {
+			if len(added) > room {
+				added = added[:room]
+			}
+			out := make([]rune, 0, len(buf)+len(added))
+			out = append(out, buf[:cur]...)
+			out = append(out, added...)
+			out = append(out, buf[cur:]...)
+			m.inputBuf = string(out)
+			m.inputCursor = cur + len(added)
 		}
 	}
 	return m, nil
@@ -469,7 +596,7 @@ func (m *appModel) submitInput() (tea.Model, tea.Cmd) {
 			Forward: []string{"-t", strconv.Itoa(n)},
 			Undo:    undo,
 		}
-		return m, applyOp(fmt.Sprintf(i18n.T("timeout %ds"), n), j, func() error {
+		return m, m.startOp(fmt.Sprintf(i18n.T("timeout %ds"), n), j, func() error {
 			return efi.SetTimeout(n)
 		}, nil)
 	}
@@ -509,7 +636,7 @@ func (m *appModel) createCandidates() []createCandidate {
 			desc:    l.Path,
 			exists:  entryExists(m.boot, nameSub, pathSub),
 		}
-		m.fillESP(&c)
+		m.fillESP(&c, l)
 		c.canCreate = c.canCreate && !c.exists
 		cands = append(cands, c)
 	}
@@ -531,13 +658,35 @@ func (m *appModel) createCandidates() []createCandidate {
 }
 
 // fillESP finds a usable ESP partition (disk + partition number) for
-// efibootmgr -d/-p.
-func (m *appModel) fillESP(c *createCandidate) {
+// efibootmgr -d/-p, preferring the ESP the loader was actually found on.
+func (m *appModel) fillESP(c *createCandidate, l detect.Loader) {
+	pick := func(p detect.Part) bool {
+		if p.Parent == "" || p.PartN <= 0 {
+			return false
+		}
+		c.disk, c.part = p.DiskPath(), p.PartN
+		c.canCreate = true
+		return true
+	}
 	for i := range m.scan.ESPParts {
 		p := m.scan.ESPParts[i]
-		if p.Parent != "" && p.PartN > 0 {
-			c.disk, c.part = p.DiskPath(), p.PartN
-			c.canCreate = true
+		if l.SourceDev != "" && p.Path == l.SourceDev && pick(p) {
+			return
+		}
+	}
+	for i := range m.scan.ESPParts {
+		p := m.scan.ESPParts[i]
+		if l.ESP == "" {
+			continue
+		}
+		for _, mp := range p.MountPoints {
+			if mp == l.ESP && pick(p) {
+				return
+			}
+		}
+	}
+	for i := range m.scan.ESPParts {
+		if pick(m.scan.ESPParts[i]) {
 			return
 		}
 	}
@@ -590,6 +739,7 @@ func (m *appModel) updateCreate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "n", "q":
 		m.mode = modeNormal
+		m.rebuildStaleSections()
 		return m, nil
 	case "up", "k":
 		if m.createCursor > 0 {
@@ -608,8 +758,10 @@ func (m *appModel) updateCreate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch {
 		case c.exists:
 			m.status, m.statusErr = fmt.Sprintf(i18n.T("entry already exists: %s"), c.label), false
+			m.rebuildStaleSections()
 		case !c.canCreate:
 			m.status, m.statusErr = i18n.T("✗ no ESP partition (disk/number) found for efibootmgr"), true
+			m.rebuildStaleSections()
 		default:
 			j := &journal.Entry{
 				Forward: []string{
@@ -617,7 +769,7 @@ func (m *appModel) updateCreate(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					"-L", c.label, "-l", c.efiPath,
 				},
 			}
-			return m, applyOp(fmt.Sprintf(i18n.T("create entry %s"), c.label), j, func() error {
+			return m, m.startOp(fmt.Sprintf(i18n.T("create entry %s"), c.label), j, func() error {
 				return efi.CreateEntry(c.disk, c.part, c.label, c.efiPath)
 			}, nil)
 		}
@@ -676,7 +828,7 @@ func (m *appModel) moveUp(items []displayItem) (tea.Model, tea.Cmd) {
 			Forward: []string{"-o", strings.Join(added, ",")},
 			Undo:    orderUndoArgs(m.boot.Order),
 		}
-		return m, applyOp(i18n.T("add to boot order"), j, func() error {
+		return m, m.startOp(i18n.T("add to boot order"), j, func() error {
 			return efi.SetOrder(added)
 		}, nil)
 	case alreadyAtEdge:
@@ -687,7 +839,7 @@ func (m *appModel) moveUp(items []displayItem) (tea.Model, tea.Cmd) {
 		Forward: []string{"-o", strings.Join(newOrder, ",")},
 		Undo:    orderUndoArgs(m.boot.Order),
 	}
-	return m, applyOp(i18n.T("move up"), j, func() error {
+	return m, m.startOp(i18n.T("move up"), j, func() error {
 		return efi.SetOrder(newOrder)
 	}, nil)
 }
@@ -710,7 +862,7 @@ func (m *appModel) moveDown(items []displayItem) (tea.Model, tea.Cmd) {
 		Forward: []string{"-o", strings.Join(newOrder, ",")},
 		Undo:    orderUndoArgs(m.boot.Order),
 	}
-	return m, applyOp(i18n.T("move down"), j, func() error {
+	return m, m.startOp(i18n.T("move down"), j, func() error {
 		return efi.SetOrder(newOrder)
 	}, nil)
 }
@@ -729,7 +881,7 @@ func (m *appModel) setDefault(items []displayItem) (tea.Model, tea.Cmd) {
 		Forward: []string{"-o", strings.Join(newOrder, ",")},
 		Undo:    orderUndoArgs(m.boot.Order),
 	}
-	return m, applyOp(fmt.Sprintf(i18n.T("default entry Boot%s"), it.Num), j, func() error {
+	return m, m.startOp(fmt.Sprintf(i18n.T("default entry Boot%s"), it.Num), j, func() error {
 		return efi.SetOrder(newOrder)
 	}, nil)
 }
@@ -925,16 +1077,20 @@ func (m *appModel) renderInput() string {
 			}
 		}
 	}
-	buf := m.inputBuf
-	cursor := "█"
-	if m.inputCursor < len(buf) {
-		cursor = string(buf[m.inputCursor])
-		buf = buf[:m.inputCursor] + cursor + buf[m.inputCursor+1:]
-	} else {
-		buf += cursor
+	runes := []rune(m.inputBuf)
+	cur := m.inputCursor
+	if cur < 0 {
+		cur = 0
 	}
+	if cur > len(runes) {
+		cur = len(runes)
+	}
+	var shown strings.Builder
+	shown.WriteString(string(runes[:cur]))
+	shown.WriteString("█")
+	shown.WriteString(string(runes[cur:]))
 	body := sectionStyle.Render(" "+title+" ") + "\n\n" +
-		boldStyle.Render(buf) + "\n" +
+		boldStyle.Render(shown.String()) + "\n" +
 		dimStyle.Render(strings.TrimSpace(hint+i18n.T(" · enter — apply · esc — cancel")))
 	return lip.Place(m.modalWidth(56), 9, lip.Center, lip.Center, modalStyle.Render(body))
 }

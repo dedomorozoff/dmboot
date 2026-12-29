@@ -16,6 +16,19 @@ Boot0003* Linux Firmware Updater	HD(1,GPT,3333-4444,0x1000,0x40000)/\EFI\arch\fw
 Boot0004  Old Disabled Entry	HD(1,GPT,5555-6666,0x2000,0x40000)
 `
 
+func TestParseOrderFlexible(t *testing.T) {
+	got := parseOrder("BootOrder: 000A, 0002 ,0001")
+	want := []string{"000a", "0002", "0001"}
+	if len(got) != len(want) {
+		t.Fatalf("order = %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("order[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
 func TestParse(t *testing.T) {
 	info, err := parse(sample)
 	if err != nil {

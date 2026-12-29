@@ -22,12 +22,15 @@ func undoLastCmd() tea.Cmd {
 		if !ok {
 			return undoDoneMsg{desc: i18n.T("nothing to undo")}
 		}
+		if dryRun {
+			return undoDoneMsg{desc: "DRY-RUN: " + fmt.Sprintf(i18n.T("undo: %s"), e.Desc)}
+		}
 		var err error
 		switch {
 		case e.Undo != nil:
 			err = efi.Run(e.Undo...)
 		case e.File != nil:
-			err = kvfile.Restore(e.File.Path)
+			err = kvfile.RestoreFrom(e.File.Path, e.File.Backup)
 		}
 		if err != nil {
 			return undoDoneMsg{desc: fmt.Sprintf(i18n.T("undo: %s"), e.Desc), err: err}

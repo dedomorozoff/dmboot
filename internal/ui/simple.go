@@ -39,6 +39,23 @@ type simpleItem struct {
 	sourceDev  string
 }
 
+func (m *appModel) clearSimplePending() {
+	m.pendingDefault = ""
+	m.pendingLabel = ""
+	m.pendingApply = nil
+}
+
+// cloneKV returns an independent copy of a parsed config so menu actions can
+// render the prospective file without mutating UI state from a command goroutine.
+func cloneKV(f *kvfile.File) *kvfile.File {
+	if f == nil {
+		return nil
+	}
+	c := *f
+	c.Lines = append([]kvfile.Line(nil), f.Lines...)
+	return &c
+}
+
 func (m *appModel) simpleItems() []simpleItem {
 	var items []simpleItem
 	for _, it := range m.displayItems() {
@@ -49,22 +66,36 @@ func (m *appModel) simpleItems() []simpleItem {
 	for i, sec := range m.sections {
 		switch sec.kind {
 		case "systemd-boot":
+			dh := strings.TrimSpace(sec.defaultHint)
 			for _, e := range sec.entries {
 				title := e.Title
 				if title == "" {
 					title = baseName(e.Path)
 				}
+				val := baseName(e.Path)
+				isDef := false
+				if m.pendingDefault != "" {
+					isDef = m.pendingDefault == val || m.pendingDefault == title
+				} else if dh != "" {
+					isDef = dh == val || dh == title || dh == strings.TrimSuffix(val, ".conf")
+				}
 				items = append(items, simpleItem{
-					kind:      simpleMenuEntry,
-					menuTitle: title,
-					menuSub:   baseName(e.Path),
-					menuKind:  sec.kind,
+					kind:       simpleMenuEntry,
+					menuTitle:  title,
+					menuSub:    val,
+					menuKind:   sec.kind,
+					grubSecIdx: i,
+					grubValue:  val,
+					isDefault:  isDef,
+					sourceDev:  sec.sourceDev,
 				})
 			}
 		case "grub":
 			for idx, e := range sec.grubEntries {
 				val := e.Title
-				if e.ID != "" {
+				if e.Value != "" {
+					val = e.Value
+				} else if e.ID != "" {
 					val = e.ID
 				}
 				isDef := false
@@ -91,6 +122,34 @@ func (m *appModel) simpleItems() []simpleItem {
 					grubSecIdx: i,
 					grubValue:  val,
 					isDefault:  isDef,
+					sourceDev:  sec.sourceDev,
+				})
+			}
+		case "freebsd":
+			dh := strings.TrimSpace(sec.defaultHint)
+			for _, e := range sec.entries {
+				title := e.Title
+				if title == "" {
+					title = baseName(e.Path)
+				}
+				if title == "" {
+					continue
+				}
+				isDef := false
+				if m.pendingDefault != "" {
+					isDef = m.pendingDefault == title || m.pendingLabel == title
+				} else if dh != "" && dh == title {
+					isDef = true
+				}
+				items = append(items, simpleItem{
+					kind:       simpleMenuEntry,
+					menuTitle:  title,
+					menuSub:    sec.title,
+					menuKind:   sec.kind,
+					grubSecIdx: i,
+					grubValue:  title,
+					isDefault:  isDef,
+					sourceDev:  sec.sourceDev,
 				})
 			}
 		}
@@ -129,11 +188,8 @@ func (m *appModel) simpleItems() []simpleItem {
 	// remembered external devices: always visible, can be scanned again
 	seenSrc := map[string]bool{}
 	for _, it := range items {
-		if it.menuKind == "grub" && it.menuSub != "" {
-			// menuSub for external grub is like "GRUB (/dev/sdb1)"; recover dev
-			if i := strings.LastIndex(it.menuSub, "("); i >= 0 && strings.HasSuffix(it.menuSub, ")") {
-				seenSrc[it.menuSub[i+1:len(it.menuSub)-1]] = true
-			}
+		if it.sourceDev != "" {
+			seenSrc[it.sourceDev] = true
 		}
 	}
 	for _, path := range devices.Load() {
@@ -158,13 +214,13 @@ func (m *appModel) updateSimple(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "q", "ctrl+c":
 		return m, tea.Quit
 	case "enter", "y":
-		if m.pendingApply != nil {
+		if m.pendingApply != nil && m.simpleCursor == m.pendingCursor {
 			act := m.pendingApply
-			m.pendingApply = nil
-			m.pendingDefault = ""
+			m.clearSimplePending()
 			m.mode = modeNormal
 			return m, act.run()
 		}
+		m.clearSimplePending()
 		if m.simpleCursor < len(items) {
 			si := items[m.simpleCursor]
 			switch si.kind {
@@ -179,20 +235,23 @@ func (m *appModel) updateSimple(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 				m.pendingDefault = si.grubValue
 				if m.pendingDefault == "" {
+					m.pendingDefault = si.menuSub
+				}
+				if m.pendingDefault == "" {
 					m.pendingDefault = si.menuTitle
 				}
+				m.pendingLabel = si.menuTitle
 				act := m.buildMenuApplyAction(si)
 				if act == nil {
+					m.clearSimplePending()
 					return m, nil
 				}
 				m.pendingApply = act
+				m.pendingCursor = m.simpleCursor
 				m.status, m.statusErr = fmt.Sprintf(i18n.T("Selected: %s. Press Enter to confirm."), si.menuTitle), false
 				return m, nil
 			case simpleSource:
 				p := devices.PartFromScan(m.scan, si.sourceDev)
-				if m.isMounted(p.Path) {
-					unmountDevice(p.Path)
-				}
 				m.status, m.statusErr = fmt.Sprintf(i18n.T("scan device %s"), p.Path), false
 				return m, scanDeviceCmd(p)
 			}
@@ -200,12 +259,12 @@ func (m *appModel) updateSimple(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "A":
 		m.simpleMode = false
 		m.status = ""
-		m.pendingDefault = ""
-		m.pendingApply = nil
+		m.clearSimplePending()
+		m.rebuildStaleSections()
 		return m, nil
 	case "esc":
-		m.pendingDefault = ""
-		m.pendingApply = nil
+		m.clearSimplePending()
+		m.rebuildStaleSections()
 		return m, nil
 	case "L":
 		i18n.Toggle()
@@ -218,20 +277,28 @@ func (m *appModel) updateSimple(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "r":
 		m.status = ""
+		m.clearSimplePending()
+		m.rebuildStaleSections()
 		return m, refreshAll()
 	case "p":
 		if !m.probing {
+			m.clearSimplePending()
+			m.rebuildStaleSections()
 			m.probing = true
 			m.status, m.statusErr = i18n.T("Scanning for installed operating systems (os-prober)…"), false
 			return m, runProber()
 		}
 		return m, nil
 	case "d":
+		m.clearSimplePending()
+		m.rebuildStaleSections()
 		m.mode = modeDevice
 		m.deviceCursor = 0
 		m.status = ""
 		return m, nil
 	case "u":
+		m.clearSimplePending()
+		m.rebuildStaleSections()
 		return m, undoLastCmd()
 	case "up", "k":
 		if m.simpleCursor > 0 {
@@ -263,7 +330,7 @@ func (m *appModel) updateSimple(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				undo = []string{"-n", m.boot.BootNext}
 			}
 			j := &journal.Entry{Forward: []string{"-n", it.Num}, Undo: undo}
-			return m, applyOp(fmt.Sprintf(i18n.T("BootNext Boot%s"), it.Num), j, func() error {
+			return m, m.startOp(fmt.Sprintf(i18n.T("BootNext Boot%s"), it.Num), j, func() error {
 				return efi.SetBootNext(it.Num)
 			}, nil)
 		}
@@ -277,13 +344,13 @@ func (m *appModel) moveUpSimple(it displayItem) (tea.Model, tea.Cmd) {
 	case notInOrder:
 		added := appendToOrder(m.boot.Order, it.Num)
 		j := &journal.Entry{Forward: []string{"-o", strings.Join(added, ",")}, Undo: orderUndoArgs(m.boot.Order)}
-		return m, applyOp(i18n.T("add to boot order"), j, func() error { return efi.SetOrder(added) }, nil)
+		return m, m.startOp(i18n.T("add to boot order"), j, func() error { return efi.SetOrder(added) }, nil)
 	case alreadyAtEdge:
 		m.status, m.statusErr = i18n.T("already first in boot order"), false
 		return m, nil
 	}
 	j := &journal.Entry{Forward: []string{"-o", strings.Join(newOrder, ",")}, Undo: orderUndoArgs(m.boot.Order)}
-	return m, applyOp(i18n.T("move up"), j, func() error { return efi.SetOrder(newOrder) }, nil)
+	return m, m.startOp(i18n.T("move up"), j, func() error { return efi.SetOrder(newOrder) }, nil)
 }
 
 func (m *appModel) moveDownSimple(it displayItem) (tea.Model, tea.Cmd) {
@@ -297,7 +364,7 @@ func (m *appModel) moveDownSimple(it displayItem) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	j := &journal.Entry{Forward: []string{"-o", strings.Join(newOrder, ",")}, Undo: orderUndoArgs(m.boot.Order)}
-	return m, applyOp(i18n.T("move down"), j, func() error { return efi.SetOrder(newOrder) }, nil)
+	return m, m.startOp(i18n.T("move down"), j, func() error { return efi.SetOrder(newOrder) }, nil)
 }
 
 func (m *appModel) setDefaultSimple(it displayItem) (tea.Model, tea.Cmd) {
@@ -307,7 +374,7 @@ func (m *appModel) setDefaultSimple(it displayItem) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	j := &journal.Entry{Forward: []string{"-o", strings.Join(newOrder, ",")}, Undo: orderUndoArgs(m.boot.Order)}
-	return m, applyOp(fmt.Sprintf(i18n.T("default entry Boot%s"), it.Num), j, func() error { return efi.SetOrder(newOrder) }, nil)
+	return m, m.startOp(fmt.Sprintf(i18n.T("default entry Boot%s"), it.Num), j, func() error { return efi.SetOrder(newOrder) }, nil)
 }
 
 func (m *appModel) addSimpleCandidate(c createCandidate) (tea.Model, tea.Cmd) {
@@ -320,7 +387,7 @@ func (m *appModel) addSimpleCandidate(c createCandidate) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	j := &journal.Entry{Forward: []string{"-c", "-d", c.disk, "-p", strconv.Itoa(c.part), "-L", c.label, "-l", c.efiPath}}
-	return m, applyOp(fmt.Sprintf(i18n.T("create entry %s"), c.label), j, func() error {
+	return m, m.startOp(fmt.Sprintf(i18n.T("create entry %s"), c.label), j, func() error {
 		return efi.CreateEntry(c.disk, c.part, c.label, c.efiPath)
 	}, nil)
 }
@@ -329,12 +396,12 @@ func (m *appModel) buildMenuApplyAction(si simpleItem) *confirmAction {
 	switch si.menuKind {
 	case "grub":
 		sec := m.sectionAt(si.grubSecIdx)
-		if sec == nil || sec.kv == nil {
+		if sec == nil {
 			return nil
 		}
 		if sec.external {
-			if sec.sourceDev == "" {
-				m.status, m.statusErr = i18n.T("This GRUB menu is from another disk (read-only). Boot that OS's system to change its default, or I can add external GRUB editing if needed."), false
+			if sec.sourceDev == "" || !sec.externalRW {
+				m.status, m.statusErr = i18n.T("This GRUB config is read-only (not a full OS root or scan snapshot only)."), false
 				return nil
 			}
 			dev := sec.sourceDev
@@ -346,7 +413,7 @@ func (m *appModel) buildMenuApplyAction(si simpleItem) *confirmAction {
 				title: i18n.T("Set default and apply GRUB"),
 				desc:  fmt.Sprintf(i18n.T("Set GRUB default to \"%s\" on %s and regenerate config? (mounts disk read-write)"), title, dev),
 				run: func() tea.Cmd {
-					return applyOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\" on %s"), title, dev), nil, func() error {
+					return m.startOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\" on %s"), title, dev), nil, func() error {
 						return applyExternalGrubDefault(dev, cfgRel, val)
 					}, func() {
 						if s := m.sectionAt(secIdx); s != nil {
@@ -356,71 +423,161 @@ func (m *appModel) buildMenuApplyAction(si simpleItem) *confirmAction {
 				},
 			}
 		}
-		sec.kv.Set(grub.KeyDefault, si.grubValue)
-		j := &journal.Entry{File: &journal.FileChange{Path: sec.kv.Path, Backup: sec.kv.Path + ".dmboot.bak"}}
-		secIdx := si.grubSecIdx
+		if sec.kv == nil {
+			return nil
+		}
+		applyPath := sec.applyPath
+		if applyPath == "" {
+			applyPath = defaultGrubCfgPath()
+		}
+		j := &journal.Entry{
+			Forward: []string{"grub-mkconfig", "-o", applyPath},
+		}
 		val := si.grubValue
 		title := si.menuTitle
+		entry := cloneKV(sec.kv)
+		entry.Set(grub.KeyDefault, val)
+		content := entry.Render()
 		return &confirmAction{
 			title: i18n.T("Set default and apply GRUB"),
-			desc:  fmt.Sprintf(i18n.T("Set GRUB default to \"%s\" and regenerate %s?"), si.menuTitle, sec.applyPath),
+			desc:  fmt.Sprintf(i18n.T("Set GRUB default to \"%s\" and regenerate %s?"), si.menuTitle, applyPath),
 			run: func() tea.Cmd {
-				return applyOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\""), title), j, func() error {
-					if err := kvfile.SaveWithBackup(sec.kv.Path, sec.kv.Render()); err != nil {
+				return m.startOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\""), title), j, func() error {
+					if err := saveConfigFile(j, sec.kv.Path, content); err != nil {
 						return err
 					}
-					return grub.Apply(sec.applyPath)
+					return grub.Apply(applyPath)
 				}, func() {
+					sec.kv.Set(grub.KeyDefault, val)
 					sec.clearDirty()
-					if s := m.sectionAt(secIdx); s != nil {
-						s.defaultHint = val
-					}
+					sec.defaultHint = val
 				})
 			},
 		}
 	case "systemd-boot":
-		for _, sec := range m.sections {
-			if sec.kind == "systemd-boot" && sec.kv != nil {
-				sec.kv.Set("default", si.menuSub)
-				j := &journal.Entry{File: &journal.FileChange{Path: sec.kv.Path, Backup: sec.kv.Path + ".dmboot.bak"}}
-				title := si.menuTitle
-				val := si.menuSub
-				return &confirmAction{
-					title: i18n.T("Set default and apply"),
-					desc:  fmt.Sprintf(i18n.T("Set default entry to \"%s\" in %s?"), title, sec.kv.Path),
-					run: func() tea.Cmd {
-						return applyOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\""), title), j, func() error {
-							return kvfile.SaveWithBackup(sec.kv.Path, sec.kv.Render())
-						}, func() {
-							sec.clearDirty()
-							if s := m.sectionAt(si.grubSecIdx); s != nil {
-								s.defaultHint = val
-							}
-						})
-					},
+		sec := m.sectionAt(si.grubSecIdx)
+		if sec == nil || sec.kind != "systemd-boot" {
+			for _, s := range m.sections {
+				if s.kind == "systemd-boot" {
+					sec = s
+					break
 				}
 			}
 		}
+		if sec == nil || sec.kv == nil {
+			return nil
+		}
+		title := si.menuTitle
+		val := si.menuSub
+		descPath := sec.kv.Path
+		if sec.external {
+			if sec.sourceDev == "" || sec.cfgRel == "" || !sec.externalRW {
+				m.status, m.statusErr = i18n.T("This systemd-boot config is read-only."), false
+				return nil
+			}
+			dev, rel, secIdx := sec.sourceDev, sec.cfgRel, si.grubSecIdx
+			descPath = dev + rel
+			return &confirmAction{
+				title: i18n.T("Set default and apply"),
+				desc:  fmt.Sprintf(i18n.T("Set default entry to \"%s\" in %s?"), title, descPath),
+				run: func() tea.Cmd {
+					return m.startOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\""), title), nil, func() error {
+						return applyExternalKV(dev, rel, " ", func(f *kvfile.File) error {
+							f.Set("default", val)
+							return nil
+						})
+					}, func() {
+						if s := m.sectionAt(secIdx); s != nil {
+							if s.kv != nil {
+								s.kv.Set("default", val)
+							}
+							s.defaultHint = val
+							s.clearDirty()
+						}
+					})
+				},
+			}
+		}
+		j := &journal.Entry{}
+		entry := cloneKV(sec.kv)
+		entry.Set("default", val)
+		content := entry.Render()
+		return &confirmAction{
+			title: i18n.T("Set default and apply"),
+			desc:  fmt.Sprintf(i18n.T("Set default entry to \"%s\" in %s?"), title, descPath),
+			run: func() tea.Cmd {
+				return m.startOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\""), title), j, func() error {
+					return saveConfigFile(j, sec.kv.Path, content)
+				}, func() {
+					sec.kv.Set("default", val)
+					sec.clearDirty()
+					sec.defaultHint = val
+				})
+			},
+		}
 	case "freebsd":
 		var fsec *loaderSection
-		for i := range m.sections {
-			if m.sections[i].kind == "freebsd" {
-				fsec = m.sections[i]
-				break
+		secIdx := si.grubSecIdx
+		if s := m.sectionAt(secIdx); s != nil && s.kind == "freebsd" {
+			fsec = s
+		} else {
+			for i := range m.sections {
+				if m.sections[i].kind == "freebsd" {
+					fsec = m.sections[i]
+					secIdx = i
+					break
+				}
 			}
 		}
 		if fsec == nil || fsec.kv == nil {
 			return nil
 		}
-		fsec.kv.Set(freebsd.KeyDefaultKernel, si.grubValue)
-		fsec.kv.Set(freebsd.KeyAutobootDelay, si.grubValue)
+		val := si.grubValue
+		if val == "" {
+			val = si.menuTitle
+		}
+		if fsec.external {
+			if fsec.sourceDev == "" || fsec.cfgRel == "" || !fsec.externalRW {
+				m.status, m.statusErr = i18n.T("This FreeBSD config is read-only."), false
+				return nil
+			}
+			dev, rel := fsec.sourceDev, fsec.cfgRel
+			return &confirmAction{
+				title: i18n.T("Set default and apply"),
+				desc:  fmt.Sprintf(i18n.T("Set FreeBSD default kernel to \"%s\" in %s%s?"), si.menuTitle, dev, rel),
+				run: func() tea.Cmd {
+					return m.startOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\""), si.menuTitle), nil, func() error {
+						return applyExternalKV(dev, rel, "=", func(f *kvfile.File) error {
+							f.Set(freebsd.KeyDefaultKernel, val)
+							return nil
+						})
+					}, func() {
+						if s := m.sectionAt(secIdx); s != nil {
+							if s.kv != nil {
+								s.kv.Set(freebsd.KeyDefaultKernel, val)
+							}
+							s.defaultHint = val
+							s.clearDirty()
+						}
+					})
+				},
+			}
+		}
+		j := &journal.Entry{}
+		entry := cloneKV(fsec.kv)
+		entry.Set(freebsd.KeyDefaultKernel, val)
+		content := entry.Render()
 		return &confirmAction{
 			title: i18n.T("Set default and apply"),
 			desc:  fmt.Sprintf(i18n.T("Set FreeBSD default kernel to \"%s\" in %s?"), si.menuTitle, fsec.kv.Path),
 			run: func() tea.Cmd {
-				return applyOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\""), si.menuTitle), nil, func() error {
-					return kvfile.SaveWithBackup(fsec.kv.Path, fsec.kv.Render())
-				}, func() { fsec.clearDirty() })
+				return m.startOp(fmt.Sprintf(i18n.T("Default OS set to \"%s\""), si.menuTitle), j, func() error {
+					return saveConfigFile(j, fsec.kv.Path, content)
+				}, func() {
+					fsec.kv.Set(freebsd.KeyDefaultKernel, val)
+					fsec.defaultHint = val
+					fsec.clearDirty()
+				})
 			},
 		}
 	case "limine":
@@ -451,7 +608,11 @@ func (m *appModel) renderSimple() string {
 	b.WriteString(sectionStyle.Render(i18n.T("Choose system and boot order")) + "\n")
 	b.WriteString(dimStyle.Render(i18n.T("Top entry boots first. Move your OS up and press Enter to make it default.")) + "\n")
 	if m.pendingDefault != "" {
-		b.WriteString(defaultStyle.Render(fmt.Sprintf(i18n.T("Selected as default: %s — press Enter to confirm."), m.pendingDefault)) + "\n")
+		label := m.pendingLabel
+		if label == "" {
+			label = m.pendingDefault
+		}
+		b.WriteString(defaultStyle.Render(fmt.Sprintf(i18n.T("Selected as default: %s — press Enter to confirm."), label)) + "\n")
 	}
 	b.WriteString("\n")
 

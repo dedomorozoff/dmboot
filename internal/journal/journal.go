@@ -13,7 +13,7 @@ import (
 // FileChange describes a config file save that can be reverted.
 type FileChange struct {
 	Path   string `json:"path"`
-	Backup string `json:"backup"` // path+".dmboot.bak"; missing → file was newly created
+	Backup string `json:"backup"` // exact backup file; empty → file was newly created
 }
 
 // Entry is one recorded operation.
@@ -95,6 +95,9 @@ func LastUndoable(path string) (int, Entry, bool) {
 		return -1, Entry{}, false
 	}
 	for i := len(all) - 1; i >= 0; i-- {
+		if all[i].Dry {
+			continue
+		}
 		if !all[i].Undone && (all[i].Undo != nil || all[i].File != nil) {
 			return i, all[i], true
 		}

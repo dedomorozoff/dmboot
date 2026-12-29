@@ -5,6 +5,7 @@ package efi
 import (
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -37,17 +38,24 @@ func (i *Info) DefaultNum() string {
 	return i.Order[0]
 }
 
-// Available reports whether the efibootmgr utility can be executed.
+// Available reports whether the machine booted in UEFI mode, i.e. whether
+// UEFI boot variables can exist at all. Mutating entries still requires
+// efibootmgr.
 func Available() bool {
-	_, err := exec.LookPath("efibootmgr")
-	return err == nil
+	st, err := os.Stat("/sys/firmware/efi")
+	return err == nil && st.IsDir()
 }
 
 // Read returns a snapshot of the current UEFI boot configuration.
-// Reading works for unprivileged users on most systems; changing
-// entries requires root.
+// It reads efivarfs directly when possible and falls back to efibootmgr.
 func Read() (*Info, error) {
-	if !Available() {
+	if _, err := os.Stat("/sys/firmware/efi"); err != nil {
+		return nil, errors.New(i18n.T("system not booted in UEFI mode (no EFI variables)"))
+	}
+	if info, err := readEfivars(); err == nil {
+		return info, nil
+	}
+	if _, err := exec.LookPath("efibootmgr"); err != nil {
 		return nil, errors.New(i18n.T("efibootmgr utility not found in PATH"))
 	}
 	out, err := exec.Command("efibootmgr", "-v").Output()
@@ -67,9 +75,9 @@ func parse(s string) (*Info, error) {
 		line = strings.TrimRight(line, "\r")
 		switch {
 		case strings.HasPrefix(line, "BootCurrent:"):
-			info.CurrentBoot = strings.TrimSpace(strings.TrimPrefix(line, "BootCurrent:"))
+			info.CurrentBoot = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "BootCurrent:")))
 		case strings.HasPrefix(line, "BootNext:"):
-			info.BootNext = strings.TrimSpace(strings.TrimPrefix(line, "BootNext:"))
+			info.BootNext = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "BootNext:")))
 		case strings.HasPrefix(line, "Timeout:"):
 			info.Timeout = parseTimeout(line)
 		case strings.HasPrefix(line, "BootOrder:"):
@@ -94,13 +102,19 @@ func parseTimeout(line string) int {
 }
 
 func parseOrder(line string) []string {
-	fields := strings.Fields(strings.TrimPrefix(line, "BootOrder:"))
-	if len(fields) == 0 {
+	rest := strings.TrimSpace(strings.TrimPrefix(line, "BootOrder:"))
+	if rest == "" {
 		return nil
 	}
+	fields := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t'
+	})
 	var order []string
 	for _, f := range fields {
-		order = append(order, strings.Split(f, ",")...)
+		f = strings.ToLower(strings.TrimSpace(f))
+		if f != "" {
+			order = append(order, f)
+		}
 	}
 	return order
 }
@@ -139,6 +153,9 @@ func parseEntry(line string) Entry {
 // write operations (all require root) ---------------------------------------
 
 func run(args ...string) error {
+	if _, err := exec.LookPath("efibootmgr"); err != nil {
+		return errors.New(i18n.T("efibootmgr utility not found in PATH"))
+	}
 	out, err := exec.Command("efibootmgr", args...).CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))

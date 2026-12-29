@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -32,7 +33,8 @@ type loaderSection struct {
 	dirty       map[string]bool
 	external    bool
 	sourceDev   string
-	cfgRel      string // grub.cfg path relative to source device root (external)
+	cfgRel      string // grub.cfg / loader.conf path relative to source device root (external)
+	externalRW  bool   // external config can be modified by remounting the device
 	defaultHint string
 }
 
@@ -71,32 +73,67 @@ func (m *appModel) buildSections() {
 		return
 	}
 	seen := map[string]bool{}
+	grubLocal := false
 	for _, l := range m.scan.Loaders {
 		var sec *loaderSection
-		switch l.Kind {
-		case "grub", "grub-config":
-			key := "grub:" + l.Path
-			if l.MenuTitles != nil {
-				key = "grubext:" + l.Path
-			}
-			if seen[key] {
-				continue
-			}
-			// allow multiple grub sources if external scanned ones
-			if l.MenuTitles == nil {
-				if seen["grub-local"] {
+		if l.SourceDev != "" {
+			// Loader found on a scanned (now unmounted) partition: build it
+			// from the snapshot captured while the device was mounted.
+			switch l.Kind {
+			case "grub", "grub-config":
+				if l.Kind != "grub-config" && !strings.HasSuffix(l.Rel, "grub.cfg") {
+					continue // EFI binary, not a config file
+				}
+				key := "grubext:" + l.SourceDev + ":" + l.Rel
+				if seen[key] {
 					continue
 				}
-				seen["grub-local"] = true
 				seen[key] = true
-				if strings.HasSuffix(l.Path, "grub.cfg") {
-					sec = grubSectionFromLoader(filepath.Dir(l.Path), l.Path, l)
-				} else {
-					sec = grubSectionFromLoader(filepath.Dir(l.Path), "", l)
+				sec = grubExternalSection(l)
+			case "systemd-boot":
+				if !strings.HasSuffix(l.Rel, "loader/loader.conf") {
+					continue
 				}
-			} else {
+				key := "sdbootext:" + l.SourceDev + ":" + l.Rel
+				if seen[key] {
+					continue
+				}
 				seen[key] = true
-				sec = grubSectionFromLoader(filepath.Dir(l.Path), l.Path, l)
+				sec = sdbootExternalSection(l)
+			case "limine":
+				if !strings.HasSuffix(l.Rel, ".conf") {
+					continue
+				}
+				key := "limineext:" + l.SourceDev + ":" + l.Rel
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				sec = limineExternalSection(l)
+			case "freebsd":
+				if l.Rel != "/boot/loader.conf" {
+					continue
+				}
+				key := "freebsdext:" + l.SourceDev + ":" + l.Rel
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				sec = freebsdExternalSection(l)
+			}
+			if sec != nil {
+				m.sections = append(m.sections, sec)
+			}
+			continue
+		}
+		switch l.Kind {
+		case "grub", "grub-config":
+			if grubLocal {
+				continue
+			}
+			sec = grubSectionFromLoader(l)
+			if sec != nil {
+				grubLocal = true
 			}
 		case "systemd-boot":
 			if seen["systemd-boot"] {
@@ -116,6 +153,10 @@ func (m *appModel) buildSections() {
 				kv:    limine.Load(conf),
 			}
 		case "freebsd":
+			// FreeBSD EFI binaries detected on an ESP are not config files.
+			if !strings.HasSuffix(l.Path, "boot/loader.conf") {
+				continue
+			}
 			if seen["freebsd:"+l.Path] {
 				continue
 			}
@@ -125,6 +166,11 @@ func (m *appModel) buildSections() {
 				kind:  "freebsd",
 				title: "FreeBSD (" + l.Path + ")",
 				kv:    freebsd.LoadConf(l.Path),
+			}
+			if sec.kv != nil {
+				if v, ok := sec.kv.Get(freebsd.KeyDefaultKernel); ok {
+					sec.defaultHint = v
+				}
 			}
 			if root != "" {
 				for _, e := range freebsd.ReadEntries(root) {
@@ -138,65 +184,137 @@ func (m *appModel) buildSections() {
 	}
 }
 
-func grubSectionFromLoader(grubDir, cfgHint string, l detect.Loader) *loaderSection {
-	cfg := ""
-	if cfgHint != "" && strings.HasSuffix(cfgHint, "grub.cfg") {
-		if fileExists(cfgHint) {
-			cfg = cfgHint
-		} else if len(l.MenuTitles) > 0 || l.ConfigText != "" {
-			cfg = cfgHint // external, may not exist on disk now
+func grubSectionFromLoader(l detect.Loader) *loaderSection {
+	grubDir := ""
+	if l.Kind == "grub" {
+		if st, err := os.Stat(l.Path); err == nil && st.IsDir() {
+			grubDir = l.Path
 		}
 	}
+	cfg := findGrubCfg(grubDir)
 	if cfg == "" {
-		cfg = findGrubCfg(grubDir)
+		if grubDir != "" {
+			cfg = filepath.Join(grubDir, "grub.cfg")
+		} else {
+			cfg = defaultGrubCfgPath()
+		}
 	}
 	kv, err := grub.Load(grub.DefaultConf)
-	if err != nil && cfg == "" && len(l.MenuTitles) == 0 {
+	if err != nil && !fileExists(cfg) {
 		return nil
 	}
 	sec := &loaderSection{
-		kind:      "grub",
-		title:     "GRUB",
-		kv:        kv,
-		applyPath: cfg,
+		kind:        "grub",
+		title:       "GRUB",
+		kv:          kv,
+		applyPath:   cfg,
+		defaultHint: l.DefaultHint,
 	}
 	if kv != nil {
 		sec.title = "GRUB (" + grub.DefaultConf + ")"
-	} else if cfg != "" {
+	} else {
 		sec.title = "GRUB (" + cfg + ")"
 		sec.kv = kvfile.New(grub.DefaultConf, "=", true, true)
 	}
-	if len(l.MenuTitles) > 0 {
-		for _, t := range l.MenuTitles {
-			sec.grubEntries = append(sec.grubEntries, grub.MenuEntry{Title: t})
-		}
-		sec.external = true
-		sec.sourceDev = l.SourceDev
-		if l.Path != "" {
-			// Path was like /tmp/.../boot/grub/grub.cfg while mounted; store relative tail
-			if i := strings.Index(l.Path, "/boot/grub/"); i >= 0 {
-				sec.cfgRel = l.Path[i:]
-			} else if i := strings.Index(l.Path, "/grub/grub.cfg"); i >= 0 {
-				sec.cfgRel = l.Path[i:]
-			} else {
-				sec.cfgRel = "/boot/grub/grub.cfg"
-			}
-		}
-	} else if cfg != "" && fileExists(cfg) {
-		if ents, err := grub.ParseMenuEntries(cfg); err == nil {
-			sec.grubEntries = ents
-		}
-	}
-	if sec.external {
-		sec.title = fmt.Sprintf("GRUB (%s)", l.SourceDev)
-	}
-	sec.defaultHint = l.DefaultHint
 	if sec.defaultHint == "" && sec.kv != nil {
 		if v, ok := sec.kv.Get(grub.KeyDefault); ok {
 			sec.defaultHint = v
 		}
 	}
+	if fileExists(cfg) {
+		if ents, err := grub.ParseMenuEntries(cfg); err == nil {
+			sec.grubEntries = ents
+		}
+	}
 	return sec
+}
+
+func grubExternalSection(l detect.Loader) *loaderSection {
+	cfgRel := l.Rel
+	if cfgRel == "" {
+		cfgRel = grub.DefaultCfg
+	}
+	sec := &loaderSection{
+		kind:        "grub",
+		title:       fmt.Sprintf("GRUB (%s)", l.SourceDev),
+		external:    true,
+		sourceDev:   l.SourceDev,
+		cfgRel:      cfgRel,
+		externalRW:  l.CanWrite,
+		defaultHint: l.DefaultHint,
+	}
+	for i, t := range l.MenuTitles {
+		val := t
+		if i < len(l.MenuValues) && l.MenuValues[i] != "" {
+			val = l.MenuValues[i]
+		}
+		sec.grubEntries = append(sec.grubEntries, grub.MenuEntry{Title: t, Value: val})
+	}
+	return sec
+}
+
+func sdbootExternalSection(l detect.Loader) *loaderSection {
+	kv := kvfile.Parse(l.SourceDev+l.Rel, []byte(l.ConfigText), " ", false, false)
+	sec := &loaderSection{
+		kind:       "systemd-boot",
+		title:      fmt.Sprintf("systemd-boot (%s%s)", l.SourceDev, l.Rel),
+		kv:         kv,
+		external:   true,
+		sourceDev:  l.SourceDev,
+		cfgRel:     l.Rel,
+		externalRW: l.CanWrite,
+	}
+	if v, ok := kv.Get("default"); ok {
+		sec.defaultHint = v
+	}
+	for _, e := range l.Entries {
+		sec.entries = append(sec.entries, sdboot.Entry{
+			Title: e.Title, Path: e.Path, Linux: e.Linux, EFI: e.EFI,
+		})
+	}
+	return sec
+}
+
+func limineExternalSection(l detect.Loader) *loaderSection {
+	kv := kvfile.Parse(l.SourceDev+l.Rel, []byte(l.ConfigText), ": ", false, false)
+	return &loaderSection{
+		kind:       "limine",
+		title:      fmt.Sprintf("Limine (%s%s)", l.SourceDev, l.Rel),
+		kv:         kv,
+		external:   true,
+		sourceDev:  l.SourceDev,
+		cfgRel:     l.Rel,
+		externalRW: l.CanWrite,
+	}
+}
+
+func freebsdExternalSection(l detect.Loader) *loaderSection {
+	kv := kvfile.Parse(l.SourceDev+l.Rel, []byte(l.ConfigText), "=", true, false)
+	sec := &loaderSection{
+		kind:       "freebsd",
+		title:      fmt.Sprintf("FreeBSD (%s%s)", l.SourceDev, l.Rel),
+		kv:         kv,
+		external:   true,
+		sourceDev:  l.SourceDev,
+		cfgRel:     l.Rel,
+		externalRW: l.CanWrite,
+	}
+	if v, ok := kv.Get(freebsd.KeyDefaultKernel); ok {
+		sec.defaultHint = v
+	}
+	for _, e := range l.Entries {
+		sec.entries = append(sec.entries, sdboot.Entry{Title: e.Title, Path: e.Path})
+	}
+	return sec
+}
+
+func defaultGrubCfgPath() string {
+	if st, err := os.Stat("/boot/grub2"); err == nil && st.IsDir() {
+		if st2, err := os.Stat("/boot/grub"); err != nil || !st2.IsDir() {
+			return "/boot/grub2/grub.cfg"
+		}
+	}
+	return grub.DefaultCfg
 }
 
 func findGrubCfg(grubDir string) string {
@@ -231,6 +349,9 @@ func sdbootSection(loaderPath string) *loaderSection {
 		kind:  "systemd-boot",
 		title: "systemd-boot (" + conf + ")",
 		kv:    sdboot.Load(conf),
+	}
+	if v, ok := sec.kv.Get("default"); ok {
+		sec.defaultHint = v
 	}
 	entries, err := sdboot.ReadEntries(esp)
 	if err != nil {
@@ -269,15 +390,24 @@ func setting(sec *loaderSection, secIdx int, key, label string, numeric, allowNe
 func (m *appModel) loaderRows() []row {
 	var rows []row
 	for i, sec := range m.sections {
+		if sec.external {
+			// Scanned loaders on other disks are snapshots; edits and saves
+			// must go through the mount-aware flows in simple mode.
+			continue
+		}
 		switch sec.kind {
 		case "grub":
+			applyPath := sec.applyPath
+			if applyPath == "" {
+				applyPath = defaultGrubCfgPath()
+			}
 			rows = append(rows,
 				setting(sec, i, grub.KeyTimeout, i18n.T("GRUB_TIMEOUT (seconds, -1 = wait forever)"), true, true),
 				setting(sec, i, grub.KeyDefault, i18n.T("GRUB_DEFAULT (number, id or saved)"), false, false),
 				setting(sec, i, grub.KeyStyle, "GRUB_TIMEOUT_STYLE", false, false, "menu", "hidden", "countdown"),
 				setting(sec, i, grub.KeyOSProber, "GRUB_DISABLE_OS_PROBER", false, false, "false", "true"),
 				row{sec: sec, secIdx: i, kind: rowSave, label: i18n.T("[Save /etc/default/grub]")},
-				row{sec: sec, secIdx: i, kind: rowApply, label: fmt.Sprintf(i18n.T("[Apply: grub-mkconfig → %s]"), baseName(sec.applyPath))},
+				row{sec: sec, secIdx: i, kind: rowApply, label: fmt.Sprintf(i18n.T("[Apply: grub-mkconfig → %s]"), baseName(applyPath))},
 			)
 		case "systemd-boot":
 			rows = append(rows,
@@ -290,6 +420,12 @@ func (m *appModel) loaderRows() []row {
 				setting(sec, i, "timeout", i18n.T("timeout (seconds)"), true, false),
 				setting(sec, i, "default_entry", i18n.T("Default menu entry (number or name)"), false, false),
 				row{sec: sec, secIdx: i, kind: rowSave, label: i18n.T("[Save limine.conf]")},
+			)
+		case "freebsd":
+			rows = append(rows,
+				setting(sec, i, freebsd.KeyDefaultKernel, i18n.T("FreeBSD default kernel"), false, false),
+				setting(sec, i, freebsd.KeyAutobootDelay, i18n.T("autoboot_delay (seconds, -1 = no wait)"), true, true),
+				row{sec: sec, secIdx: i, kind: rowSave, label: i18n.T("[Save loader.conf]")},
 			)
 		}
 	}
@@ -344,33 +480,39 @@ func (m *appModel) activateLoaderRow(rows []row) (tea.Model, tea.Cmd) {
 		cur, _ := r.sec.kv.Get(r.key)
 		m.mode = modeInput
 		m.pendingInput = &inputTarget{secIdx: r.secIdx, key: r.key, numeric: r.numeric, allowNeg: r.allowNeg}
-		m.inputBuf, m.inputCursor = cur, len(cur)
+		m.inputBuf, m.inputCursor = cur, utf8.RuneCountInString(cur)
 		return m, nil
 
 	case rowSave:
 		sec := r.sec
-		j := &journal.Entry{
-			File: &journal.FileChange{
-				Path:   sec.kv.Path,
-				Backup: sec.kv.Path + ".dmboot.bak",
-			},
+		if sec.kv == nil {
+			return m, nil
 		}
-		return m, applyOp(fmt.Sprintf(i18n.T("save %s"), baseName(sec.kv.Path)), j, func() error {
-			return kvfile.SaveWithBackup(sec.kv.Path, sec.kv.Render())
+		content := sec.kv.Render()
+		j := &journal.Entry{}
+		return m, m.startOp(fmt.Sprintf(i18n.T("save %s"), baseName(sec.kv.Path)), j, func() error {
+			return saveConfigFile(j, sec.kv.Path, content)
 		}, func() { sec.clearDirty() })
 
 	case rowApply:
 		sec := r.sec
+		if sec.external {
+			return m, nil
+		}
+		cfgPath := sec.applyPath
+		if cfgPath == "" {
+			cfgPath = defaultGrubCfgPath()
+		}
 		m.mode = modeConfirm
 		m.pendingConfirm = &confirmAction{
 			title: "grub-mkconfig",
-			desc:  fmt.Sprintf(i18n.T("Regenerate %s from /etc/default/grub?\nThe current grub.cfg will be overwritten."), sec.applyPath),
+			desc:  fmt.Sprintf(i18n.T("Regenerate %s from /etc/default/grub?\nThe current grub.cfg will be overwritten."), cfgPath),
 			run: func() tea.Cmd {
 				j := &journal.Entry{
-					Forward: []string{"grub-mkconfig", "-o", sec.applyPath},
+					Forward: []string{"grub-mkconfig", "-o", cfgPath},
 				}
-				return applyOp("grub-mkconfig", j, func() error {
-					return grub.Apply(sec.applyPath)
+				return m.startOp("grub-mkconfig", j, func() error {
+					return grub.Apply(cfgPath)
 				}, nil)
 			},
 		}
@@ -406,6 +548,9 @@ func (m *appModel) renderLoader() string {
 			b.WriteString("\n" + subtitleStyle.Render("▌ "+sec.title) + "\n")
 			if sec.loadErr != nil {
 				b.WriteString("  " + errStyle.Render(fmt.Sprintf(i18n.T("entries: %s"), sec.loadErr.Error())) + "\n")
+			}
+			if sec.external {
+				b.WriteString("  " + dimStyle.Render(i18n.T("read-only snapshot from external disk (use simple mode to set default)")) + "\n")
 			}
 			for _, r := range rows {
 				if r.secIdx != si {
@@ -449,7 +594,13 @@ func (m *appModel) renderLoader() string {
 					}
 				}
 			case "grub":
-				b.WriteString(dimStyle.Render(fmt.Sprintf(i18n.T("apply: grub-mkconfig -o %s"), sec.applyPath)) + "\n")
+				if !sec.external {
+					applyPath := sec.applyPath
+					if applyPath == "" {
+						applyPath = defaultGrubCfgPath()
+					}
+					b.WriteString(dimStyle.Render(fmt.Sprintf(i18n.T("apply: grub-mkconfig -o %s"), applyPath)) + "\n")
+				}
 			}
 		}
 	}

@@ -32,9 +32,9 @@ func LoadConf(path string) *kvfile.File {
 	if path == "" {
 		return kvfile.New("", "=", false, false)
 	}
-	f, err := kvfile.Load(path, "=", false, false)
+	f, err := kvfile.Load(path, "=", true, false)
 	if err != nil {
-		return kvfile.New(path, "=", false, false)
+		return kvfile.New(path, "=", true, false)
 	}
 	return f
 }

@@ -10,11 +10,16 @@ Built on [bubbletea v2](https://charm.land/bubbletea/v2) + [lipgloss v2](https:/
 
 ## Requirements
 
-- Linux (UEFI or legacy BIOS; runs with `efibootmgr`-aware flows)
+- Linux (UEFI or legacy BIOS)
 - `go` 1.21+ (for building)
+- Disk/loader scanning is done natively via `/sys`, `/proc` and the udev
+  database — no `lsblk`, `mount`, `umount`, `findmnt` or `chroot` binaries
+  are needed.
 - For write operations: root (`sudo ./dmboot`)
-- Bootloader utilities are invoked only when needed (GRUB: `grub-mkconfig`,
-  systemd-boot/Limine: direct config write)
+- UEFI reads use efivarfs directly; changing UEFI entries uses `efibootmgr`
+  when present. GRUB apply uses `grub-mkconfig` / `grub2-mkconfig` /
+  `update-grub` / `update-grub2`; `os-prober` is optional. systemd-boot/Limine are edited
+  directly.
 
 ## Running
 
@@ -51,7 +56,7 @@ order — no tabs, no raw config keys.
 | `q` | quit |
 
 For GRUB (including external disks scanned via `d`), selecting an entry
-asks for confirmation and regenerates the config (`update-grub` / chroot).
+asks for confirmation and regenerates the config (`grub-mkconfig` / `update-grub` / `update-grub2` / chroot).
 
 ## Advanced mode
 
